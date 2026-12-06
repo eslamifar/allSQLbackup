@@ -49,15 +49,26 @@ $databases['default']['default'] = [
     Write-Fixture $r 'sites/default/settings.php' $drupal
     $p=Test-Plan $r 'Drupal' 'drupal_new' 3307
     if ($p.Databases[0].Host -ne '127.0.0.1') {throw 'Drupal host was not normalized.'}
+    Write-Fixture $r 'sites/default/settings.php' ($drupal + "`n" + @'
+$databases['default']['replica'][] = ['database' => 'replica_not_a_backup_target'];
+'@)
+    $null=Test-Plan $r 'Drupal' 'drupal_new' 3307
     Write-Fixture $r 'sites/default/settings.php' ($drupal.Replace("'synthetic-secret'","getenv('SYNTHETIC_SECRET')"))
     Assert-Unresolved $r 'literal'
     Write-Fixture $r 'sites/default/settings.php' ($drupal + "`n" + 'include "settings.local.php";')
     Assert-Unresolved $r 'external or executable'
     Write-Fixture $r 'sites/default/settings.php' ($drupal.Replace("'mysql'","'pgsql'"))
-    Assert-Unresolved $r 'driver is not supported'
+    Assert-Unresolved $r 'PostgreSQL detected'
     Write-Fixture $r 'sites/default/settings.php' $drupal
-    Write-Fixture $r 'sites/example.test/settings.php' $drupal
+    Write-Fixture $r 'sites/example.test/settings.php' ($drupal.Replace("'drupal_new'","'aliased_database'"))
+    Write-Fixture $r 'sites/sites.php' @'
+<?php
+$sites['8080.example.test.subsite'] = 'example.test';
+'@
+    Assert-Unresolved $r 'multisite alias'
+    Remove-Item -LiteralPath (Join-Path $r 'sites/sites.php')
     Assert-Unresolved $r 'multisite'
+    if ((Get-CmsFileCoverageNote 'Drupal') -notmatch 'private uploads') {throw 'Drupal file coverage note missing.'}
     $r=New-Fixture 'drupal-7'
     Write-Fixture $r 'includes/bootstrap.inc'
     Write-Fixture $r 'modules/system/system.module'

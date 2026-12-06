@@ -303,29 +303,35 @@ function Read-DrupalDatabase([string]$Root) {
         if ($tokens[$i] -ceq '}') { $braceDepth-- }
         if ($tokens[$i] -imatch '^(endif|endfor|endforeach|endswitch|endwhile|goto)$') { throw 'Conditional Drupal settings require manual review.' }
         if ($tokens[$i] -cne '$databases') { continue }
-        if ($braceDepth -ne 0 -or $tokens[$i-1] -cnotin @('php',';','}') -or $connection) {
-            throw 'Drupal database settings are conditional, duplicated, or overridden.'
+        if ($braceDepth -ne 0 -or $tokens[$i-1] -notin @('php',';','}')) {
+            throw 'Drupal database settings are conditional or overridden.'
         }
         $pos=$i+1
         if ($tokens[$pos] -ceq '[') {
-            foreach ($part in @('default','default')) {
-                if ($tokens[$pos] -cne '[' -or $tokens[$pos+2] -cne ']' -or (Convert-PhpLiteral $tokens[$pos+1]) -cne $part) {
-                    throw 'Additional Drupal database connections or overrides require manual review.'
-                }
-                $pos+=3
+            if ($tokens[$pos+2] -cne ']' -or (Convert-PhpLiteral $tokens[$pos+1]) -cne 'default' -or
+                $tokens[$pos+3] -cne '[' -or $tokens[$pos+5] -cne ']') {
+                throw 'Additional Drupal database connections or overrides require manual review.'
             }
+            $target=Convert-PhpLiteral $tokens[$pos+4]
+            $pos+=6
+            if ($target -cin @('replica','slave') -and $tokens[$pos] -ceq '[' -and $tokens[$pos+1] -ceq ']') { $pos+=2 }
             if ($tokens[$pos] -cne '=') { throw 'Drupal database settings must be a literal assignment.' }
             $pos++
-            $connection=Read-PhpMap $tokens ([ref]$pos)
+            $entry=Read-PhpMap $tokens ([ref]$pos)
+            if ($target -ceq 'default' -and -not $connection) { $connection=$entry }
+            elseif ($target -cnotin @('replica','slave')) { throw 'Duplicate primary or unsupported Drupal database target.' }
         } else {
-            if ($tokens[$pos] -cne '=') { throw 'Drupal database settings must be a literal assignment.' }
+            if ($connection -or $tokens[$pos] -cne '=') { throw 'Drupal database settings are duplicated or not a literal assignment.' }
             $pos++
             $dbs=Read-PhpMap $tokens ([ref]$pos)
             if ($dbs.Count -eq 0 -and -not $emptyInitialization) { $emptyInitialization=$true }
             else {
                 if ($dbs.Count -ne 1) { throw 'Additional Drupal database connections require manual review.' }
                 $targets=Get-CmsMapValue $dbs 'default'
-                if ($targets -isnot [System.Collections.IDictionary] -or $targets.Count -ne 1) { throw 'Additional Drupal database targets require manual review.' }
+                if ($targets -isnot [System.Collections.IDictionary]) { throw 'Expected literal Drupal database targets.' }
+                foreach ($target in $targets.Keys) {
+                    if ($target -cnotin @('default','replica','slave')) { throw 'Additional Drupal database targets require manual review.' }
+                }
                 $connection=Get-CmsMapValue $targets 'default'
             }
         }
@@ -334,7 +340,10 @@ function Read-DrupalDatabase([string]$Root) {
     }
     if (-not $connection) { throw 'Drupal primary database configuration could not be resolved.' }
     Assert-DefaultCmsTransport $connection @('unix_socket','pdo','ssl','ssl_key','ssl_cert','ssl_ca','dsn','url')
-    return New-CmsMySqlDatabase 'Drupal' (Get-CmsMapValue $connection 'driver' -Text) (Get-CmsMapValue $connection 'database' -Text) (Get-CmsMapValue $connection 'username' -Text) (Get-CmsMapValue $connection 'password' -Text) (Get-CmsMapValue $connection 'host' -Text) (Get-CmsMapValue $connection 'port' -Optional)
+    $driver=Get-CmsMapValue $connection 'driver' -Text
+    if ($driver -ieq 'pgsql') { throw 'Drupal PostgreSQL detected; this script does not have a PostgreSQL backup adapter.' }
+    if ($driver -ieq 'sqlite') { throw 'Drupal SQLite detected; this CMS layout needs a separate file-based backup plan.' }
+    return New-CmsMySqlDatabase 'Drupal' $driver (Get-CmsMapValue $connection 'database' -Text) (Get-CmsMapValue $connection 'username' -Text) (Get-CmsMapValue $connection 'password' -Text) (Get-CmsMapValue $connection 'host' -Text) (Get-CmsMapValue $connection 'port' -Optional)
 }
 
 function Read-OpenCartDatabase([string]$Path) {
@@ -804,6 +813,12 @@ function Assert-FreeBytes([string]$Path,[long]$Minimum) {
     $drive=Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='"+$device+"'")
     if (-not $drive -or $drive.FreeSpace -lt $Minimum) {throw 'Insufficient free space on backup drive.'}
 }
+function Get-CmsFileCoverageNote([string]$Platform) {
+    switch ($Platform) {
+        'Drupal' { 'Drupal: files are limited to the resolved IIS physical root. Back up any external Composer vendor files, private uploads, and config-sync directory separately.' }
+        'OpenCart' { 'OpenCart: files are limited to the resolved IIS physical root. Back up any external storage or separately mapped admin files separately.' }
+    }
+}
 function Test-WebsiteArchive([string]$Archive,$Resolved,$Plan,[string]$Stage) {
     $required=@(switch ($Plan.Platform) {'WordPress' {'wp-config.php';'wp-includes\version.php'} 'Joomla' {'configuration.php';'administrator\index.php'} 'Drupal' {'sites\default\settings.php'} 'OpenCart' {
         'config.php'; if (Test-Path -LiteralPath (Join-Path $Resolved.Physical 'admin/config.php') -PathType Leaf) {'admin\config.php'}
@@ -996,6 +1011,10 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
         }
         $resultStatus=Get-ModeStatus $BackupMode
         $coverage=if ($DatabaseOnly) {'Discovered databases only; no website files or IIS export.'} elseif ($IISOnly) {'IIS configuration only; no website archive or database backups.'} elseif ($FilesOnly) {'Explicit local files and IIS only; databases not requested.'} elseif ($Plan.Platform -eq 'ReverseProxy') {'Local files and IIS only; upstream application excluded.'} elseif ($Plan.Platform -eq 'Static') {'Local static files and IIS only.'} else {'Local files, IIS and discovered databases; no cross-system snapshot.'}
+        if ($BackupMode -in @('Full','FilesOnly')) {
+            $cmsCoverage=Get-CmsFileCoverageNote $Plan.Platform
+            if ($cmsCoverage) { $coverage+=' '+$cmsCoverage }
+        }
         $manifest=[ordered]@{Version='4.5';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
         $mf=Join-Path (Join-Path $Dest 'Manifests') "v4-$stamp.json";if (Test-Path -LiteralPath $mf) {throw 'Manifest collision.'};$created.Add($mf)
         [IO.File]::WriteAllText($mf,($manifest | ConvertTo-Json -Depth 8),$Utf8);$committed=$true
@@ -1175,6 +1194,10 @@ try {
                 }) -join ', ')
                 Write-Host "`n$target | $($r.Physical) | $($plan.Platform) | $names" -ForegroundColor Cyan
                 Write-Host "IIS application pool: $($r.Pool)"
+                if ($BackupMode -in @('Full','FilesOnly')) {
+                    $cmsCoverage=Get-CmsFileCoverageNote $plan.Platform
+                    if ($cmsCoverage) { Write-Warning $cmsCoverage }
+                }
                 if ($r.PhpHandlers.Count) {Write-Host "PHP handler candidates (IIS order): $($r.PhpHandlers.Count); first: $($r.PhpHandlers[0])"}
                 if ($plan.Issues -and $plan.Issues.Count) {throw ($plan.Issues -join ' | ')}
                 if ($Discover -or $WhatIf) {$resultStatus='PLAN'} else {Invoke-SiteBackup $r $plan $dest;$resultStatus=Get-ModeStatus $BackupMode}
