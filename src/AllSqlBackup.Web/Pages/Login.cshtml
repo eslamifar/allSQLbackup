@@ -1,0 +1,11 @@
+@page
+@model LoginModel
+@{ ViewData["Title"] = "Sign in"; }
+<h1>Sign in</h1>
+<p>Enter the local control key from the application's <code>control.token</code> file. Do not share it.</p>
+<form method="post" class="card narrow">
+  <div asp-validation-summary="All" role="alert"></div>
+  <label for="ControlKey">Local control key</label>
+  <input id="ControlKey" name="ControlKey" type="password" maxlength="64" required autocomplete="off">
+  <button>Sign in</button>
+</form>

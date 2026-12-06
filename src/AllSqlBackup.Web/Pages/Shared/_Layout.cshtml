@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>@ViewData["Title"] | allSQLbackup</title>
+  <link rel="stylesheet" href="~/site.css" asp-append-version="true">
+</head>
+<body>
+  <header class="top">
+    <a class="brand" asp-page="/Index">allSQLbackup</a>
+    @if (User.Identity?.IsAuthenticated == true)
+    {
+        <nav><a asp-page="/Index">Jobs</a><a asp-page="/Jobs/Create">New job</a></nav>
+        <form method="post" asp-page="/Login" asp-page-handler="Logout"><button class="secondary">Sign out</button></form>
+    }
+  </header>
+  <main>
+    @if (TempData["Notice"] is string notice) { <p class="notice" role="status">@notice</p> }
+    @RenderBody()
+  </main>
+</body>
+</html>

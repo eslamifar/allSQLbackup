@@ -1,0 +1,50 @@
+@page
+@model CreateJobModel
+@{ ViewData["Title"] = "New backup job"; }
+<h1>New backup job</h1>
+<p>Jobs start paused. Run a test before enabling the schedule.</p>
+<form method="post">
+  <div asp-validation-summary="All" role="alert"></div>
+  <fieldset class="card">
+    <legend>1. Connection and databases</legend>
+    <div class="grid">
+      <label>Job name <input asp-for="Form.Name" maxlength="90"></label>
+      <label>Database engine <select asp-for="Form.Engine"><option value="sqlserver">SQL Server</option><option value="mysql">MySQL</option></select></label>
+      <label>Host <input asp-for="Form.Host"></label>
+      <label>Port <input asp-for="Form.Port" min="1" max="65535"><small>SQL Server: 1433. MySQL: 3306 unless configured otherwise.</small></label>
+      <label>Username <input asp-for="Form.User" autocomplete="off"></label>
+      <label>Password <input name="Form.Password" type="password" autocomplete="new-password"></label>
+      <label><input asp-for="Form.Integrated"> Windows authentication (SQL Server)</label>
+      <label><input asp-for="Form.TrustServerCertificate"> Skip server certificate validation (lab only)</label>
+    </div>
+    <button class="secondary" asp-page-handler="Discover" formnovalidate>Test connection and discover databases</button>
+    <p class="hint">After discovery, enter the database password again before saving. Passwords are never sent back to the page.</p>
+    <div class="checks">
+      @foreach (var db in Model.DatabaseOptions)
+      {
+          <label><input type="checkbox" name="Form.Databases" value="@db" checked="@Model.Form.Databases.Contains(db, StringComparer.Ordinal)">@db</label>
+      }
+    </div>
+  </fieldset>
+  <fieldset class="card">
+    <legend>2. Backup and schedule</legend>
+    <div class="grid">
+      <label>Daily times <input asp-for="Form.Times"><small>Comma-separated, for example 02:00, 13:30.</small></label>
+      <label>Time zone ID <input asp-for="Form.TimeZone"></label>
+      <label>Backup method <select asp-for="Form.Method"><option value="full">Full</option><option value="copy-only">Copy-only full (SQL Server)</option><option value="mysql-locked">Global read lock (MySQL)</option></select></label>
+      <label>Compression <select asp-for="Form.Compression"><option value="zip">ZIP (built-in)</option><option value="rar">RAR (requires rar.exe)</option></select></label>
+      <label>SQL Server staging UNC path <input asp-for="Form.SqlServerStagingPath"><small>Required for a remote SQL Server.</small></label>
+    </div>
+  </fieldset>
+  <fieldset class="card">
+    <legend>3. Destination</legend>
+    <div class="grid">
+      <label>Destination type <select asp-for="Form.DestinationKind"><option value="local">Local folder</option><option value="share">SMB / QNAP</option><option value="ftp">FTP / explicit FTPS</option></select></label>
+      <label>Folder, UNC path, or FTP address <input asp-for="Form.DestinationPath"></label>
+      <label>FTP username <input asp-for="Form.DestinationUser" autocomplete="off"></label>
+      <label>FTP password <input name="Form.DestinationPassword" type="password" autocomplete="new-password"></label>
+      <label><input asp-for="Form.AllowPlainFtp"> Explicitly allow unencrypted FTP</label>
+    </div>
+  </fieldset>
+  <button type="submit">Save paused job</button>
+</form>

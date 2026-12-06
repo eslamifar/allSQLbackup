@@ -1,0 +1,26 @@
+name: Build and verify
+on:
+  push:
+    branches: [main, 'development/clean-foundation']
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build allSQLbackup.sln --configuration Release
+      - run: dotnet run --project tests/AllSqlBackup.Checks --configuration Release --no-build
+      - run: python tests/smoke.py
+        env:
+          CONFIGURATION: Release
+      - if: runner.os == 'Windows'
+        run: dotnet publish src/AllSqlBackup.Web --configuration Release --runtime win-x64 --self-contained false --output artifacts/win-x64

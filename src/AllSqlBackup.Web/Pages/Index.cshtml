@@ -1,0 +1,26 @@
+@page
+@model IndexModel
+@{ ViewData["Title"] = "Backup jobs"; }
+<div class="page-heading"><div><h1>Backup jobs</h1><p>Schedule and review database backups on this machine.</p></div><a class="button" asp-page="/Jobs/Create">New job</a></div>
+@if (Model.Jobs.Length == 0)
+{
+  <p class="card">No jobs yet. Create a paused job for a test database first.</p>
+}
+@foreach (var job in Model.Jobs)
+{
+  <article class="card">
+    <div class="page-heading"><h2>@job.Name</h2><span class="badge">@(job.Enabled ? "Scheduled" : "Paused")</span></div>
+    <p>@(job.Engine == "sqlserver" ? "SQL Server" : "MySQL") · @string.Join(", ", job.Databases)</p>
+    <p>Daily at @string.Join(", ", job.Times) (@job.TimeZone) · @job.Compression.ToUpperInvariant() · @job.DestinationKind</p>
+    @if (job.LastRun is { } run)
+    {
+      <p class="@(run.Success ? "success" : "error")"><strong>@(run.Success ? "Last run succeeded." : "Last run failed.")</strong> @run.Detail</p>
+      <p><time datetime="@run.Finished.ToString("O")">@run.Finished.ToString("yyyy-MM-dd HH:mm '+00:00'")</time></p>
+    }
+    else { <p>No recorded runs.</p> }
+    <div class="actions">
+      <form method="post" asp-page-handler="Run"><input type="hidden" name="id" value="@job.Id"><button>Run now</button></form>
+      <form method="post" asp-page-handler="Enabled"><input type="hidden" name="id" value="@job.Id"><input type="hidden" name="enabled" value="@(!job.Enabled ? "true" : "false")"><button class="secondary">@(job.Enabled ? "Pause schedule" : "Enable schedule")</button></form>
+    </div>
+  </article>
+}

@@ -1,0 +1,38 @@
+# Build and IDE output
+**/bin/
+**/obj/
+.vs/
+.vscode/
+**/*.user
+**/*.suo
+**/*.sln.docstates
+**/TestResults/
+**/publish/
+**/publish-*/
+artifacts/
+
+# Local data and credentials. Use only sanitized test fixtures in Git.
+.local/
+**/App_Data/
+**/*.local.json
+.env
+.env.*
+!.env.example
+**/control.token
+**/jobs.protected*
+**/instance.lock
+**/transient-secrets/
+**/staging/
+**/keys/
+*.pfx
+*.p12
+*.bak
+*.dump
+*.sql.gz
+*.partial
+*.zip
+*.rar
+*.log
+
+# Local Python smoke-test output
+**/__pycache__/
