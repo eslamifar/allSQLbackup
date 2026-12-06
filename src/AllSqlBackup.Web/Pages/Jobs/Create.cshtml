@@ -3,8 +3,10 @@
 @{
     ViewData["Title"] = "New backup job";
     var isSqlServer = Model.Form.Engine == "sqlserver";
+    var integrated = Model.Form.UsesWindowsAuthentication();
     var isFtp = Model.Form.DestinationKind == "ftp";
     var isShare = Model.Form.DestinationKind == "share";
+    var hasDestinationCredentials = isFtp || isShare;
     var destinationPathLabel = isFtp ? "Server address" : isShare ? "Network share path" : "Folder path";
 }
 <h1>New backup job</h1>
@@ -18,13 +20,13 @@
       <label>Database engine <select asp-for="Form.Engine"><option value="sqlserver">SQL Server</option><option value="mysql">MySQL</option></select></label>
       <label>Host <input asp-for="Form.Host"></label>
       <label>Port <input asp-for="Form.Port" min="1" max="65535"><small>SQL Server: 1433. MySQL: 3306 unless configured otherwise.</small></label>
-      <label>Username <input asp-for="Form.User" autocomplete="off"></label>
-      <label>Password <input name="Form.Password" type="password" autocomplete="new-password"></label>
-      <label><input asp-for="Form.Integrated"> Windows authentication (SQL Server)</label>
+      <label data-db-credentials hidden="@integrated">Username <input asp-for="Form.User" autocomplete="off" disabled="@integrated"></label>
+      <label data-db-credentials hidden="@integrated">Password <input name="Form.Password" type="password" autocomplete="new-password" disabled="@integrated"></label>
+      <label data-windows-auth hidden="@(!isSqlServer)"><input asp-for="Form.Integrated" disabled="@(!isSqlServer)"> Windows authentication (SQL Server)</label>
       <label><input asp-for="Form.TrustServerCertificate"> Skip server certificate validation (lab only)</label>
     </div>
     <button class="secondary" asp-page-handler="Discover" formnovalidate>Test connection and discover databases</button>
-    <p class="hint">After discovery, enter the database password again before saving. Passwords are never sent back to the page.</p>
+    <p class="hint" data-db-password-hint hidden="@integrated">After discovery, enter the database password again before saving. Passwords are never sent back to the page.</p>
     <div class="checks">
       @foreach (var db in Model.DatabaseOptions)
       {
@@ -38,13 +40,18 @@
       <label>Daily times <input asp-for="Form.Times"><small>Comma-separated, for example 02:00, 13:30.</small></label>
       <label>Time zone ID <input asp-for="Form.TimeZone"></label>
       <label>Backup method <select asp-for="Form.Method"><option value="full">Full</option><option value="copy-only">Copy-only full (SQL Server)</option><option value="mysql-locked">Global read lock (MySQL)</option></select></label>
-      <label>Compression <select asp-for="Form.Compression"><option value="zip">ZIP (built-in)</option><option value="rar">RAR (requires rar.exe)</option></select></label>
+      <label>Compression <select asp-for="Form.Compression"><option value="zip">ZIP (built-in)</option><option value="rar" disabled="@(!Model.RarAvailable)">RAR (installed WinRAR)</option></select>
+        @if (!Model.RarAvailable)
+        {
+            <small>RAR is not available. Install WinRAR on the backup machine or use built-in ZIP.</small>
+        }
+      </label>
     </div>
     <details data-sql-staging hidden="@(!isSqlServer)" open="@(!string.IsNullOrWhiteSpace(Model.Form.SqlServerStagingPath))">
       <summary>Advanced SQL Server settings</summary>
-      <label>Temporary network share (UNC)
+      <label>Temporary network share (UNC) <small>Leave blank for local SQL Server.</small>
         <input asp-for="Form.SqlServerStagingPath" disabled="@(!isSqlServer)">
-        <small>Leave blank when SQL Server and this app run on the same machine and can use local staging. For remote SQL Server, enter a private share (for example, \\server\backup-staging). SQL Server must be able to write to it, and this app must be able to create folders and read files there. This is not the final destination.</small>
+        <small>If SQL Server and this app run on different machines, the current backup method needs a private share (for example, \\server\backup-staging). SQL Server must be able to write to it, and this app must be able to create folders and read files there. This is not the final destination.</small>
       </label>
     </details>
   </fieldset>
@@ -53,11 +60,11 @@
     <div class="grid">
       <label>Destination type <select asp-for="Form.DestinationKind"><option value="local">Local folder</option><option value="share">SMB / QNAP</option><option value="ftp">FTP / explicit FTPS</option></select></label>
       <label><span data-destination-path-label>@destinationPathLabel</span> <input asp-for="Form.DestinationPath" aria-describedby="@(isShare ? "destination-path-help" : null)"></label>
-      <label data-transfer-only hidden="@(!isFtp)">Username <input asp-for="Form.DestinationUser" autocomplete="off" disabled="@(!isFtp)"></label>
-      <label data-transfer-only hidden="@(!isFtp)">Password <input name="Form.DestinationPassword" type="password" autocomplete="new-password" disabled="@(!isFtp)"></label>
-      <label data-transfer-only hidden="@(!isFtp)"><input asp-for="Form.AllowPlainFtp" disabled="@(!isFtp)"> Explicitly allow unencrypted FTP</label>
+      <label data-destination-credentials hidden="@(!hasDestinationCredentials)">Username <input asp-for="Form.DestinationUser" autocomplete="off" disabled="@(!hasDestinationCredentials)"></label>
+      <label data-destination-credentials hidden="@(!hasDestinationCredentials)">Password <input name="Form.DestinationPassword" type="password" autocomplete="new-password" disabled="@(!hasDestinationCredentials)"></label>
+      <label data-legacy-ftp hidden="@(!isFtp)"><input asp-for="Form.AllowPlainFtp" disabled="@(!isFtp)"> Explicitly allow unencrypted FTP</label>
     </div>
-    <p class="hint" id="destination-path-help" data-share-only hidden="@(!isShare)">This app uses its Windows account to access the share. Grant that account access on the share and its folder.</p>
+    <p class="hint" id="destination-path-help" data-share-only hidden="@(!isShare)">Leave both fields blank to use the Windows account running the app. For a separate SMB account, enter both fields, for example NASNAME\backupuser or DOMAIN\backupuser.</p>
     <noscript><p class="hint">Enable JavaScript to show settings for other destination types.</p></noscript>
   </fieldset>
   <button type="submit">Save paused job</button>

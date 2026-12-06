@@ -37,4 +37,21 @@ public sealed class BackupRulesTests
         Assert.AreEqual(2121, Rules.FtpTarget(secure).Port);
         Assert.ThrowsExactly<ArgumentException>(() => Rules.FtpTarget(plain));
     }
+
+    [TestMethod]
+    public void SmbCanUseWindowsIdentityOrACompleteSeparateCredentialPair()
+    {
+        var share = new Destination("share", @"\\NAS01\Backups\SQL", null, null, false);
+        Assert.IsNull(Rules.ShareIdentity(share));
+        Assert.ThrowsExactly<ArgumentException>(() => Rules.ShareIdentity(share with { User = "backup" }));
+        Assert.ThrowsExactly<ArgumentException>(() => Rules.ShareIdentity(share with { Password = "sample" }));
+
+        var credentialed = share with { User = "backup", Password = "sample" };
+        Assert.AreEqual(("backup", "NAS01"), Rules.ShareIdentity(credentialed)!.Value);
+        Assert.AreEqual(("backup", "AVIC"), Rules.ShareIdentity(credentialed with { User = @"AVIC\backup" })!.Value);
+        Assert.AreEqual(("backup@domain.test", (string?)null),
+            Rules.ShareIdentity(credentialed with { User = "backup@domain.test" })!.Value);
+        Assert.ThrowsExactly<ArgumentException>(() => Rules.ShareIdentity(credentialed with { Path = @"\\?\C:\Backups" }));
+        Assert.ThrowsExactly<ArgumentException>(() => Rules.ShareIdentity(credentialed with { Path = @"\\NAS01" }));
+    }
 }

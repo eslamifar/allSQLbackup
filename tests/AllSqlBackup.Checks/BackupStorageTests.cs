@@ -18,10 +18,16 @@ public sealed class BackupStorageTests
         {
             var protector = DataProtectionProvider.Create(new DirectoryInfo(paths.Keys));
             var store = new JobStore(paths, protector);
-            var job = store.Add(BackupRulesTests.Example(root));
+            var draft = BackupRulesTests.Example(root);
+            var job = store.Add(draft with { Destination = draft.Destination with
+                { Kind = "share", User = "synthetic-smb", Password = "synthetic-smb-secret" } });
             Assert.IsFalse(job.Enabled);
-            Assert.IsFalse(File.ReadAllText(Path.Combine(root, "jobs.protected")).Contains("synthetic-secret", StringComparison.Ordinal));
-            Assert.AreEqual(job.Id, store.List().Single().Id);
+            var encrypted = File.ReadAllText(Path.Combine(root, "jobs.protected"));
+            Assert.IsFalse(encrypted.Contains("synthetic-secret", StringComparison.Ordinal));
+            Assert.IsFalse(encrypted.Contains("synthetic-smb-secret", StringComparison.Ordinal));
+            var stored = store.List().Single();
+            Assert.AreEqual(job.Id, stored.Id);
+            Assert.AreEqual("synthetic-smb-secret", stored.Configuration.Destination.Password);
         }
         finally
         {

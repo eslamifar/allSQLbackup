@@ -7,10 +7,12 @@ using MySqlConnector;
 
 namespace AllSqlBackup.Web.Pages;
 
-public sealed class CreateJobModel(EngineSelector engines, JobStore store) : PageModel
+public sealed class CreateJobModel(EngineSelector engines, JobStore store, Delivery delivery) : PageModel
 {
     [BindProperty]
     public BackupForm Form { get; set; } = new();
+
+    public bool RarAvailable => delivery.RarExecutable is not null;
 
     public string[] DatabaseOptions { get; private set; } = [];
 
@@ -32,6 +34,7 @@ public sealed class CreateJobModel(EngineSelector engines, JobStore store) : Pag
         try
         {
             Rules.Check(draft);
+            delivery.CheckAvailability(draft);
             var allowed = await engines.Pick(draft.Source).ListAsync(draft.Source, token);
             DatabaseOptions = allowed;
             if (draft.Databases.Except(allowed, StringComparer.Ordinal).Any())

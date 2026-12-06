@@ -27,9 +27,35 @@ public static class Rules
         if (j.Destination.Kind is "local" or "share")
         {
             if (string.IsNullOrWhiteSpace(j.Destination.Path) || !System.IO.Path.IsPathFullyQualified(j.Destination.Path) || (j.Destination.Kind == "share" && !j.Destination.Path.StartsWith(@"\\"))) throw new ArgumentException("Enter an absolute path, or a UNC path for a network share.");
+            if (j.Destination.Kind == "share") _ = ShareIdentity(j.Destination);
         }
         else if (j.Destination.Kind == "ftp") _ = FtpTarget(j.Destination);
         else throw new ArgumentException("Choose Local, SMB share or FTP/FTPS.");
+    }
+    public static (string User, string? Domain)? ShareIdentity(Destination destination)
+    {
+        var user = destination.User?.Trim();
+        var password = destination.Password;
+        if (string.IsNullOrEmpty(user) && string.IsNullOrEmpty(password))
+            return null;
+        if (string.IsNullOrEmpty(user) || string.IsNullOrEmpty(password)
+            || user.Any(char.IsControl) || password.Contains('\0'))
+            throw new ArgumentException("For an SMB share, enter both Username and Password or leave both blank.");
+
+        var path = destination.Path;
+        var components = path.StartsWith(@"\\", StringComparison.Ordinal) ? path[2..].Split('\\') : [];
+        if (components.Length < 2 || string.IsNullOrWhiteSpace(components[0]) || string.IsNullOrWhiteSpace(components[1])
+            || components[0] is "." or ".." or "?" || components[1] is "." or ".." or "?"
+            || path.Contains('/') || path.Any(char.IsControl))
+            throw new ArgumentException("Use a standard SMB path: \\\\server\\share.");
+
+        var account = user.Split('\\');
+        if (account.Length == 2 && account.All(part => !string.IsNullOrWhiteSpace(part)))
+            return (account[1], account[0]);
+        if (account.Length == 1)
+            return (user, user.Contains('@') ? null : components[0]);
+
+        throw new ArgumentException("Use a username, SERVER\\username, DOMAIN\\username, or user@domain.");
     }
     public static Uri FtpTarget(Destination d)
     {

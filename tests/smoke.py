@@ -15,7 +15,8 @@ import urllib.request
 with tempfile.TemporaryDirectory() as directory:
     root = pathlib.Path(directory)
     port = os.environ.get("SMOKE_PORT", "15817")
-    settings = dict(os.environ, DataRoot=directory, ControlPort=port, ASPNETCORE_ENVIRONMENT="Production")
+    settings = dict(os.environ, DataRoot=directory, ControlPort=port, ASPNETCORE_ENVIRONMENT="Production",
+                    Tools__Rar=str(root / "not-installed.exe"))
     web = pathlib.Path("src/AllSqlBackup.Web/bin") / os.environ.get("CONFIGURATION", "Debug") / "net10.0/AllSqlBackup.Web.dll"
     client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
     base_url = f"http://127.0.0.1:{port}"
@@ -71,9 +72,24 @@ with tempfile.TemporaryDirectory() as directory:
             status, new_job = request("/Jobs/Create")
             assert status == 200
             assert b"Folder path" in new_job and b"FTP username" not in new_job
-            assert len(re.findall(rb"<label[^>]*data-transfer-only[^>]*hidden=", new_job)) == 3
+            assert len(re.findall(rb"<label[^>]*data-destination-credentials[^>]*hidden=", new_job)) == 2
+            assert re.search(rb"<label[^>]*data-legacy-ftp[^>]*hidden=", new_job)
+            assert len(re.findall(rb"<label data-db-credentials[^>]*>", new_job)) == 2
+            assert not re.search(rb"<label[^>]*data-db-credentials[^>]*hidden=", new_job)
             assert re.search(rb"<details[^>]*data-sql-staging[^>]*>\s*<summary>", new_job)
             assert request("/backup-job-form.js")[0] == 200
+            assert re.search(rb'<option[^>]*value="rar"[^>]*disabled=', new_job)
+            csrf = re.search(rb'name="__RequestVerificationToken"[^>]+value="([^"]+)"', new_job)
+            assert csrf, new_job
+            _, windows_auth_form = request("/Jobs/Create?handler=Discover", {
+                "__RequestVerificationToken": csrf.group(1).decode(),
+                "Form.Engine": "sqlserver", "Form.Host": "127.0.0.1", "Form.Port": 1,
+                "Form.Integrated": "true", "Form.Password": "unused-db-password",
+                "Form.DestinationKind": "share", "Form.DestinationPassword": "unused-smb-password",
+            }, encoded_form=True)
+            assert len(re.findall(rb"<label[^>]*data-db-credentials[^>]*hidden=", windows_auth_form)) == 2
+            assert not re.search(rb"<label[^>]*data-destination-credentials[^>]*hidden=", windows_auth_form)
+            assert b"unused-db-password" not in windows_auth_form and b"unused-smb-password" not in windows_auth_form
 
             draft = {
                 "name": "Smoke",
@@ -85,6 +101,9 @@ with tempfile.TemporaryDirectory() as directory:
                                 "user": None, "password": None, "allowPlainFtp": False},
                 "sqlServerStagingPath": None,
             }
+            unavailable = draft | {"compression": "rar"}
+            status, body = request("/api/jobs", unavailable, key)
+            assert status == 400 and b"RAR requires an installed WinRAR" in body, (status, body)
             status, body = request("/api/jobs", draft, key)
             assert status == 200 and b"sentinel-lab-only" not in body, (status, body)
             job = json.loads(body)

@@ -24,14 +24,21 @@ public sealed class BackupForm
     public bool AllowPlainFtp { get; set; }
     public string? SqlServerStagingPath { get; set; }
 
-    public Connection ToConnection() => new(Engine, Host, Port, User ?? "", Password, Integrated, TrustServerCertificate);
+    public bool UsesWindowsAuthentication() => Engine == "sqlserver" && Integrated;
+
+    public Connection ToConnection()
+    {
+        var integrated = UsesWindowsAuthentication();
+        return new(Engine, Host, Port, integrated ? "" : User ?? "", integrated ? null : Password,
+            integrated, TrustServerCertificate);
+    }
 
     public JobDraft ToDraft() => new(Name?.Trim() ?? "", ToConnection(), Databases,
         Times.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
         TimeZone, Method, Compression,
         new Destination(DestinationKind, DestinationPath?.Trim() ?? "",
-            DestinationKind == "ftp" ? DestinationUser : null,
-            DestinationKind == "ftp" ? DestinationPassword : null,
+            DestinationKind is "ftp" or "share" ? DestinationUser : null,
+            DestinationKind is "ftp" or "share" ? DestinationPassword : null,
             DestinationKind == "ftp" && AllowPlainFtp),
         Engine == "sqlserver" ? SqlServerStagingPath?.Trim() : null);
 }

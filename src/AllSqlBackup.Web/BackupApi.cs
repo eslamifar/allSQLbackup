@@ -14,9 +14,9 @@ public static class BackupApi
             catch (Microsoft.Data.SqlClient.SqlException e) { return Results.BadRequest(new { error = $"SQL Server connection failed (error {e.Number}). Check credentials, TLS and accessibility." }); }
             catch (MySqlConnector.MySqlException e) { return Results.BadRequest(new { error = $"MySQL connection failed (error {e.Number}). Check credentials, TLS and accessibility." }); }
         });
-        app.MapPost("/api/jobs", (JobDraft draft, JobStore store) =>
+        app.MapPost("/api/jobs", (JobDraft draft, JobStore store, Delivery delivery) =>
         {
-            try { Rules.Check(draft); return Results.Ok(SafeJob.From(store.Add(draft))); }
+            try { Rules.Check(draft); delivery.CheckAvailability(draft); return Results.Ok(SafeJob.From(store.Add(draft))); }
             catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
         });
         app.MapPost("/api/jobs/{id:guid}/enabled", (Guid id, SetEnabled request, JobStore store) =>

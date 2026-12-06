@@ -9,6 +9,40 @@ namespace AllSqlBackup.Infrastructure;
 
 public sealed class Delivery(IConfiguration config)
 {
+    public string? RarExecutable
+    {
+        get
+        {
+            var configured = config["Tools:Rar"];
+            if (!string.IsNullOrWhiteSpace(configured))
+                return IsUsableTool(configured) ? configured : null;
+
+            if (!OperatingSystem.IsWindows()) return null;
+
+            foreach (var folder in new[] { Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86 })
+            {
+                var root = Environment.GetFolderPath(folder);
+                if (string.IsNullOrEmpty(root)) continue;
+                var candidate = Path.Combine(root, "WinRAR", "rar.exe");
+                if (IsUsableTool(candidate)) return candidate;
+            }
+            return null;
+        }
+    }
+
+    public void CheckAvailability(JobDraft draft)
+    {
+        if (draft.Compression == "rar" && RarExecutable is null)
+            throw new ArgumentException("RAR requires an installed WinRAR or a valid Tools__Rar setting. ZIP is built in.");
+        if (draft.Destination.Kind == "share" && Rules.ShareIdentity(draft.Destination) is not null
+            && !OperatingSystem.IsWindows())
+            throw new ArgumentException("Separate SMB credentials require the app to run on Windows.");
+    }
+
+    private static bool IsUsableTool(string path) => Path.IsPathFullyQualified(path)
+        && (!OperatingSystem.IsWindows() || Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+        && File.Exists(path);
+
     public async Task PackAsync(string method, string archive, string input, CancellationToken token)
     {
         if (method == "zip")
@@ -22,7 +56,7 @@ public sealed class Delivery(IConfiguration config)
         }
         else
         {
-            var rar = config["Tools:Rar"] ?? throw new InvalidOperationException("Set Tools__Rar to the trusted rar.exe path.");
+            var rar = RarExecutable ?? throw new BackupInputException("RAR requires an installed WinRAR or a valid Tools__Rar setting.");
             await NativeTool.RunAsync(rar, ["a", "-ep", "-m5", archive, input],token);
             await NativeTool.RunAsync(rar, ["t", archive], token);
         }
@@ -30,7 +64,26 @@ public sealed class Delivery(IConfiguration config)
 
     public async Task SendAsync(Destination d, string archive, CancellationToken token)
     {
-        if (d.Kind == "ftp") { await UploadFtpAsync(d,archive,token); return; }
+        if (d.Kind == "ftp")
+        {
+            await UploadFtpAsync(d, archive, token);
+            return;
+        }
+
+        if (d.Kind == "share" && Rules.ShareIdentity(d) is { } identity)
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new BackupInputException("Separate SMB credentials require the app to run on Windows.");
+            await WindowsShare.RunAsAsync(identity.User, identity.Domain, d.Password!, () => CopyAsync(d, archive, token));
+            return;
+        }
+
+        await CopyAsync(d, archive, token);
+    }
+
+    private static async Task CopyAsync(Destination d, string archive, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
         Directory.CreateDirectory(d.Path);
         var final = Path.Combine(d.Path,Path.GetFileName(archive));
         var part = final + ".partial";
