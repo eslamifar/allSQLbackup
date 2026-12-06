@@ -1,9 +1,15 @@
 @page
 @model CreateJobModel
-@{ ViewData["Title"] = "New backup job"; }
+@{
+    ViewData["Title"] = "New backup job";
+    var isSqlServer = Model.Form.Engine == "sqlserver";
+    var isFtp = Model.Form.DestinationKind == "ftp";
+    var isShare = Model.Form.DestinationKind == "share";
+    var destinationPathLabel = isFtp ? "Server address" : isShare ? "Network share path" : "Folder path";
+}
 <h1>New backup job</h1>
 <p>Jobs start paused. Run a test before enabling the schedule.</p>
-<form method="post">
+<form method="post" id="backup-job-form">
   <div asp-validation-summary="All" role="alert"></div>
   <fieldset class="card">
     <legend>1. Connection and databases</legend>
@@ -33,18 +39,27 @@
       <label>Time zone ID <input asp-for="Form.TimeZone"></label>
       <label>Backup method <select asp-for="Form.Method"><option value="full">Full</option><option value="copy-only">Copy-only full (SQL Server)</option><option value="mysql-locked">Global read lock (MySQL)</option></select></label>
       <label>Compression <select asp-for="Form.Compression"><option value="zip">ZIP (built-in)</option><option value="rar">RAR (requires rar.exe)</option></select></label>
-      <label>SQL Server staging UNC path <input asp-for="Form.SqlServerStagingPath"><small>Required for a remote SQL Server.</small></label>
     </div>
+    <details data-sql-staging hidden="@(!isSqlServer)" open="@(!string.IsNullOrWhiteSpace(Model.Form.SqlServerStagingPath))">
+      <summary>Advanced SQL Server settings</summary>
+      <label>Temporary network share (UNC)
+        <input asp-for="Form.SqlServerStagingPath" disabled="@(!isSqlServer)">
+        <small>Leave blank when SQL Server and this app run on the same machine and can use local staging. For remote SQL Server, enter a private share (for example, \\server\backup-staging). SQL Server must be able to write to it, and this app must be able to create folders and read files there. This is not the final destination.</small>
+      </label>
+    </details>
   </fieldset>
   <fieldset class="card">
     <legend>3. Destination</legend>
     <div class="grid">
       <label>Destination type <select asp-for="Form.DestinationKind"><option value="local">Local folder</option><option value="share">SMB / QNAP</option><option value="ftp">FTP / explicit FTPS</option></select></label>
-      <label>Folder, UNC path, or FTP address <input asp-for="Form.DestinationPath"></label>
-      <label>FTP username <input asp-for="Form.DestinationUser" autocomplete="off"></label>
-      <label>FTP password <input name="Form.DestinationPassword" type="password" autocomplete="new-password"></label>
-      <label><input asp-for="Form.AllowPlainFtp"> Explicitly allow unencrypted FTP</label>
+      <label><span data-destination-path-label>@destinationPathLabel</span> <input asp-for="Form.DestinationPath" aria-describedby="@(isShare ? "destination-path-help" : null)"></label>
+      <label data-transfer-only hidden="@(!isFtp)">Username <input asp-for="Form.DestinationUser" autocomplete="off" disabled="@(!isFtp)"></label>
+      <label data-transfer-only hidden="@(!isFtp)">Password <input name="Form.DestinationPassword" type="password" autocomplete="new-password" disabled="@(!isFtp)"></label>
+      <label data-transfer-only hidden="@(!isFtp)"><input asp-for="Form.AllowPlainFtp" disabled="@(!isFtp)"> Explicitly allow unencrypted FTP</label>
     </div>
+    <p class="hint" id="destination-path-help" data-share-only hidden="@(!isShare)">This app uses its Windows account to access the share. Grant that account access on the share and its folder.</p>
+    <noscript><p class="hint">Enable JavaScript to show settings for other destination types.</p></noscript>
   </fieldset>
   <button type="submit">Save paused job</button>
 </form>
+<script src="~/backup-job-form.js" asp-append-version="true" defer></script>

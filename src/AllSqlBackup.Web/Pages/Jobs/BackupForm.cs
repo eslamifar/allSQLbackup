@@ -29,6 +29,9 @@ public sealed class BackupForm
     public JobDraft ToDraft() => new(Name?.Trim() ?? "", ToConnection(), Databases,
         Times.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
         TimeZone, Method, Compression,
-        new Destination(DestinationKind, DestinationPath?.Trim() ?? "", DestinationUser, DestinationPassword, AllowPlainFtp),
-        SqlServerStagingPath?.Trim());
+        new Destination(DestinationKind, DestinationPath?.Trim() ?? "",
+            DestinationKind == "ftp" ? DestinationUser : null,
+            DestinationKind == "ftp" ? DestinationPassword : null,
+            DestinationKind == "ftp" && AllowPlainFtp),
+        Engine == "sqlserver" ? SqlServerStagingPath?.Trim() : null);
 }

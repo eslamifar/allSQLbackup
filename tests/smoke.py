@@ -68,7 +68,12 @@ with tempfile.TemporaryDirectory() as directory:
                 "ControlKey": key, "__RequestVerificationToken": csrf.group(1).decode()
             }, encoded_form=True)
             assert code == 200 and b"Backup jobs" in dashboard, dashboard
-            assert request("/Jobs/Create")[0] == 200
+            status, new_job = request("/Jobs/Create")
+            assert status == 200
+            assert b"Folder path" in new_job and b"FTP username" not in new_job
+            assert len(re.findall(rb"<label[^>]*data-transfer-only[^>]*hidden=", new_job)) == 3
+            assert re.search(rb"<details[^>]*data-sql-staging[^>]*>\s*<summary>", new_job)
+            assert request("/backup-job-form.js")[0] == 200
 
             draft = {
                 "name": "Smoke",
