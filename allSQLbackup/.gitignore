@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+.vs/
+**/*.user
+*.bak
+*.sql
+*.zip
+*.rar
+*.token
+*.protected

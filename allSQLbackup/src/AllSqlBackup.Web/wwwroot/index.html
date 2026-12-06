@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>allSQLbackup</title><link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
+<body><main>
+<header><h1>allSQLbackup</h1><p>پشتیبان‌گیری SQL Server و MySQL روی همین ماشین</p></header>
+<section><label>کلید محلی مدیریت <input id="key" type="password" dir="ltr" autocomplete="off"></label> <button id="load">باز کردن پنل</button><p class="hint">کلید را از فایل control.token روی خود سرور بردارید. آن را به اشتراک نگذارید.</p></section>
+<p id="status" role="status" aria-live="polite"></p>
+<section id="panel" hidden>
+<h2>Job جدید</h2>
+<form id="job">
+<div class="grid">
+<label>نام Job <input id="name" required></label>
+<label>نوع دیتابیس <select id="engine"><option value="sqlserver">SQL Server</option><option value="mysql">MySQL</option></select></label>
+<label>سرور <input id="host" value="localhost" dir="ltr" required></label>
+<label>پورت <input id="port" type="number" min="1" max="65535" value="1433" required></label>
+<label>کاربر دیتابیس <input id="user" autocomplete="off" dir="ltr"></label>
+<label>رمز دیتابیس <input id="password" type="password" dir="ltr" autocomplete="new-password"></label>
+<label><input id="integrated" type="checkbox"> احراز هویت ویندوز (SQL Server)</label>
+<label><input id="trust" type="checkbox"> اعتماد به گواهی سرور بدون اعتبارسنجی (فقط محیط آزمایش)</label>
+</div>
+<button type="button" id="discover">آزمایش اتصال و دریافت دیتابیس‌ها</button>
+<fieldset><legend>دیتابیس‌های انتخابی</legend><div id="dbs">ابتدا اتصال را آزمایش کنید.</div></fieldset>
+<div class="grid">
+<label>ساعت‌ها، جدا با کاما <input id="times" value="02:00" dir="ltr" required></label>
+<label>منطقه زمانی <input id="zone" value="Asia/Tehran" dir="ltr" required></label>
+<label>روش بکاپ <select id="method"><option value="full">Full</option><option value="copy-only">Copy-only full (SQL Server)</option><option value="mysql-locked">Full with global read lock (MySQL)</option></select></label>
+<label>فشرده‌سازی <select id="compression"><option value="zip">ZIP</option><option value="rar">RAR (نیازمند rar.exe)</option></select></label>
+<label>نوع مقصد <select id="dest"><option value="local">پوشهٔ محلی</option><option value="share">SMB / QNAP</option><option value="ftp">FTP / FTPS</option></select></label>
+<label>مسیر مقصد <input id="path" dir="ltr" required></label>
+<label>کاربر FTP <input id="destuser" dir="ltr" autocomplete="off"></label>
+<label>رمز FTP <input id="destpass" dir="ltr" type="password" autocomplete="new-password"></label>
+<label><input id="plain" type="checkbox"> اجازهٔ FTP بدون رمزنگاری</label>
+<label>مسیر UNC موقت برای SQL Server راه‌دور <input id="sqlstage" dir="ltr"></label>
+</div>
+<button type="submit">ذخیرهٔ Job (غیرفعال)</button>
+</form>
+<h2>Jobها و آخرین نتیجه</h2><button id="refresh" type="button">به‌روزرسانی</button><div id="jobs"></div>
+</section>
+</main></body></html>

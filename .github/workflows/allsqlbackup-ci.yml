@@ -1,0 +1,28 @@
+name: allSQLbackup build and checks
+on:
+  push:
+    branches: ['development/allsqlbackup-mvp']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: allSQLbackup
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet build allSQLbackup.sln -c Release
+      - run: dotnet run --project tests/AllSqlBackup.Checks -c Release --no-build
+      - run: python tests/smoke.py
+        env:
+          CONFIGURATION: Release
+      - if: runner.os == 'Windows'
+        run: dotnet publish src/AllSqlBackup.Web -c Release -r win-x64 --self-contained false --output publish-win-x64
