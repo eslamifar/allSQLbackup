@@ -18,7 +18,7 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - run: dotnet build allSQLbackup.sln --configuration Release
-      - run: dotnet run --project tests/AllSqlBackup.Checks --configuration Release --no-build
+      - run: dotnet test allSQLbackup.sln --configuration Release --no-build
       - run: python tests/smoke.py
         env:
           CONFIGURATION: Release

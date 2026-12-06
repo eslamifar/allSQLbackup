@@ -25,12 +25,14 @@ reverse proxy, firewall rule, VPN, or NAT.
 
 ## Build and check
 
+In Visual Studio, use **Test > Test Explorer** to run the MSTest checks.
+
 From the repository root:
 
 ```powershell
 dotnet restore .\allSQLbackup.sln
 dotnet build .\allSQLbackup.sln --no-restore
-dotnet run --project .\tests\AllSqlBackup.Checks --no-build
+dotnet test .\allSQLbackup.sln --no-build
 ```
 
 | Project | Owns |
