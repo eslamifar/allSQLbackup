@@ -20,3 +20,4 @@ jobs:
             throw 'Windows PowerShell 5.1 is required for this check.'
           }
           & .\IIS\Test-CmsDiscovery.ps1
+          & .\IIS\Test-FullFallback.ps1

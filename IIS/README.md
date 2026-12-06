@@ -1,4 +1,4 @@
-# PD Website Backup (IIS) — V4.5
+# PD Website Backup (IIS) — V4.6
 
 Standalone website and database backup utility for Windows IIS. It is separate from the allSQLbackup application and does not require building that application.
 
@@ -32,7 +32,7 @@ Run discovery first:
 .\BackupWebsite.ps1 'example.com,example.org/app' 'D:\backup' -WhatIf
 ```
 
-Both modes inspect IIS and configuration without database logins or backup writes. PLAN means discovery succeeded, not that backup or restore has been tested. UNRESOLVED requires investigation.
+Both modes inspect IIS and configuration without database logins or backup writes. `PLAN` means discovery succeeded, not that backup or restore has been tested. In a Full `-WhatIf`, `PLAN_WITH_WARNINGS` means files and IIS are planned but database coverage is incomplete. `-Discover` and `-DatabaseOnly -WhatIf` still report unresolved configurations as `UNRESOLVED`.
 
 Run an actual backup:
 
@@ -47,12 +47,14 @@ The first argument accepts IIS site names and optional application/virtual-direc
 
 | Mode | Website files | Databases | IIS configuration |
 |---|---|---|---|
-| Default (Full) | Yes | Yes, when detected | Yes |
+| Default (Full) | Yes | Resolved databases; warning for unresolved coverage | Yes |
 | `-FilesOnly` | Yes | No | Yes |
 | `-DatabaseOnly` | No | Yes | No |
 | `-IISOnly` | No | No | Yes |
 
 Modes are mutually exclusive. Use `-WhatIf` with any mode to inspect the plan. DatabaseOnly requires at least one explicitly discovered database and rejects unresolved connections; no empty successful backup is created. IISOnly does not archive site contents or read database connection strings. FilesOnly does not require database discovery.
+
+In Full mode, unresolved database discovery does not prevent publishing the verified website and IIS archives. Independently resolved databases are still included. The console, per-site manifest, central report, and `-Status` report `PARTIAL` and the reason, not a complete Full success. If database discovery finds no connection for a known static site, that is a normal Full success; for unrecognized dynamic sites, a missing connection is not proof of no database. An actual dump or archive failure is still `FAILED`.
 
 Examples:
 
@@ -102,7 +104,7 @@ D:\backup\example.org\app\
 
 Archives are separate RAR files (RAR5 Best, recovery record 3%) with SHA256 sidecars. The script tests archives and records results in manifests and logs. Central V4 reports are under %ProgramData%\PDWebsiteBackup\Reports.
 
-Retention is independent for Full, FilesOnly, DatabaseOnly and IISOnly: 14 distinct daily, 8 weekly and 6 monthly successful backup periods, with overlapping periods retained only once. DatabaseOnly additionally retains every run within the 14 most recent successful backup days (useful for four-hour schedules); older weekly/monthly periods retain the newest run. Full and FilesOnly retain the existing V4 policy. Each mode has a separate last-status file and central status row; use -Status with a mode flag to filter. The 30-hour stale indicator applies only to Full; check AgeHours for custom schedules. Older failed reports with no recorded mode are shown as LegacyUnknown. Legacy V2/V3 archives are preserved by V4 retention. Inspect the first successful backup and subsequent retention runs before relying on automatic cleanup.
+Retention is independent for Full, FilesOnly, DatabaseOnly and IISOnly: 14 distinct daily, 8 weekly and 6 monthly successful backup periods, with overlapping periods retained only once. DatabaseOnly additionally retains every run within the 14 most recent successful backup days (useful for four-hour schedules); older weekly/monthly periods retain the newest run. Full and FilesOnly retain the existing V4 policy. Partial runs never apply retention, do not consume a successful Full retention slot, and are not automatically deleted by Full retention. Review partial runs before space accumulates. Each mode has a separate last-status file and central status row; use -Status with a mode flag to filter. The 30-hour stale indicator applies only to Full; check AgeHours for custom schedules. Older failed reports with no recorded mode are shown as LegacyUnknown. Legacy V2/V3 archives are preserved by V4 retention. Inspect the first successful backup and subsequent retention runs before relying on automatic cleanup.
 
 ## Windows Task Scheduler
 
@@ -126,6 +128,8 @@ Backups may contain credentials, application secrets and personal data. RAR arch
 IIS exports are not a complete server image: private SSL keys, all server-global settings and every individual file ACL are not guaranteed to be included. Online database and file backups are not an atomic snapshot. Test a complete restore in an isolated environment.
 
 ## Validation status
+
+V4.6 tests Full fallback with synthetic filesystem outputs, including partial manifests, published archives and checksums, skipped retention, and strict DatabaseOnly. Real IIS export, RAR, database backup, and restore are still target-server checks.
 
 V4.5 adds parser-only fixtures for Drupal 7/modern, OpenCart, Magento 2, rejected configurations, and WordPress, Joomla and .NET regressions. Run them with Windows PowerShell 5.1 using `.\Test-CmsDiscovery.ps1` from the IIS directory. They use synthetic configuration in temporary folders and do not start IIS, PHP, or a database client. On the target server, confirm `-DatabaseOnly -WhatIf` lists the expected database names and then test backup and restore before changing an existing schedule.
 
