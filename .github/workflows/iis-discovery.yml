@@ -1,0 +1,22 @@
+name: IIS discovery fixtures
+on:
+  push:
+    branches: [main]
+    paths: ['IIS/**', '.github/workflows/iis-discovery.yml']
+  pull_request:
+    branches: [main]
+    paths: ['IIS/**', '.github/workflows/iis-discovery.yml']
+permissions:
+  contents: read
+jobs:
+  parser:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check CMS planning in Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Windows PowerShell 5.1 is required for this check.'
+          }
+          & .\IIS\Test-CmsDiscovery.ps1

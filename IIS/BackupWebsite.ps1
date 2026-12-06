@@ -1,4 +1,4 @@
-﻿# PD Website Backup V4.4 - Windows PowerShell 5.1 (64-bit)
+﻿# PD Website Backup V4.5 - Windows PowerShell 5.1 (64-bit)
 # Usage: .\BackupWebsite.ps1 'site1,site2/subfolder' 'D:\backup'
 # No arguments: prompt for target sites, destination and backup mode.
 # Run as Administrator or SYSTEM. No scheduled tasks are created by this file.
@@ -121,7 +121,7 @@ function Resolve-IISWebsite([string]$Target, $Manager) {
     $physical = [Environment]::ExpandEnvironmentVariables($mapping.Physical)
     $tail = $urlPath.Substring($(if ($mapping.Virtual -eq '/') { 1 } else { $mapping.Virtual.Length })).Trim('/')
     if ($tail) { $physical = Join-Path $physical ($tail.Replace('/','\')) }
-    if ($physical -notmatch '^[A-Za-z]:\\') { throw 'Only local drive paths are supported in V4.4.' }
+    if ($physical -notmatch '^[A-Za-z]:\\') { throw 'Only local drive paths are supported in V4.5.' }
     $physical = [IO.Path]::GetFullPath($physical)
     Assert-NoReparsePath $physical
     if (-not (Test-Path -LiteralPath $physical -PathType Container)) { throw "Website directory not found: $physical" }
@@ -202,34 +202,257 @@ function Get-CmsValue([string[]]$Tokens,[string]$Name,[string]$Platform,[switch]
     return $values[0]
 }
 
+# A bounded parser for PHP literal maps; never evaluates PHP, includes, or expressions.
+function Read-PhpMap([string[]]$Tokens,[ref]$Cursor,[int]$Depth=0) {
+    if ($Depth -ge 16 -or $Cursor.Value -ge $Tokens.Length) { throw 'PHP configuration array is too deeply nested or incomplete.' }
+    $opening=$Tokens[$Cursor.Value]; $Cursor.Value++
+    if ($opening -ceq '[') { $closing=']' }
+    elseif ($opening -ieq 'array' -and $Tokens[$Cursor.Value] -ceq '(') { $Cursor.Value++; $closing=')' }
+    else { throw 'Expected a literal PHP array.' }
+    $map=New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    while ($Cursor.Value -lt $Tokens.Length -and $Tokens[$Cursor.Value] -cne $closing) {
+        $keyToken=$Tokens[$Cursor.Value]; $Cursor.Value++
+        if ($keyToken -match '^[0-9]+$') { $key=$keyToken } else { $key=Convert-PhpLiteral $keyToken }
+        if ($Cursor.Value+2 -ge $Tokens.Length -or $Tokens[$Cursor.Value] -cne '=' -or $Tokens[$Cursor.Value+1] -cne '>') {
+            throw 'Expected an explicit PHP configuration key and literal value.'
+        }
+        $Cursor.Value+=2
+        $valueToken=$Tokens[$Cursor.Value]
+        if ($valueToken -ieq 'array' -or $valueToken -ceq '[') { $value=Read-PhpMap $Tokens $Cursor ($Depth+1) }
+        else {
+            $Cursor.Value++
+            switch -Regex ($valueToken) {
+                '^0$|^[1-9][0-9]*$' {
+                    $number=0L
+                    if (-not [long]::TryParse($valueToken,[ref]$number)) { throw 'PHP configuration number is out of range.' }
+                    $value=$number
+                    break
+                }
+                '^true$' { $value=$true; break }
+                '^false$' { $value=$false; break }
+                '^null$' { $value=$null; break }
+                default { $value=Convert-PhpLiteral $valueToken }
+            }
+        }
+        if ($map.ContainsKey($key)) { throw 'Duplicate PHP configuration key; refusing to guess the active value.' }
+        $map.Add($key,$value)
+        if ($Tokens[$Cursor.Value] -ceq ',') { $Cursor.Value++ }
+        elseif ($Tokens[$Cursor.Value] -cne $closing) { throw 'Expected a separator in PHP configuration array.' }
+    }
+    if ($Cursor.Value -ge $Tokens.Length) { throw 'Unterminated PHP configuration array.' }
+    $Cursor.Value++
+    return ,$map
+}
+
+function Get-CmsPhpConfig([string]$Path) {
+    Assert-NoReparsePath $Path
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'CMS database configuration file is missing.' }
+    if ((Get-Item -LiteralPath $Path).Length -gt 1MB) { throw 'CMS database configuration exceeds the 1 MiB inspection limit.' }
+    # Suppress parser details from malformed PHP; tokens can include credentials.
+    $tokens=Get-PhpTokens $Path
+    if ($tokens.Length -lt 3 -or ($tokens[0..2] -join '') -ine '<?php' -or ($tokens -join ' ') -match '<\s+<\s+<') {
+        throw 'Expected a standard PHP configuration file without heredoc or nowdoc.'
+    }
+    for ($i=3; $i -lt $tokens.Length; $i++) {
+        if ($tokens[$i] -imatch '^(include|include_once|require|require_once|eval)$') { throw 'CMS configuration includes external or executable settings; review manually.' }
+        if ($tokens[$i] -ceq '?' -and $tokens[$i+1] -ceq '>' -and $i -ne $tokens.Length-2) {
+            throw 'Multiple PHP sections in CMS configuration require manual review.'
+        }
+    }
+    return ,$tokens
+}
+
+function Get-CmsMapValue($Map,[string]$Key,[switch]$Optional,[switch]$Text) {
+    if ($Map -isnot [System.Collections.IDictionary]) { throw 'Expected a nested CMS configuration array.' }
+    if (-not $Map.ContainsKey($Key)) {
+        if ($Optional) { return }
+        throw "Expected a literal CMS configuration key: $Key"
+    }
+    $value=$Map[$Key]
+    if ($Text -and $value -isnot [string]) { throw "Expected a quoted CMS configuration value: $Key" }
+    return ,$value
+}
+
+function Assert-DefaultCmsTransport($Map,[string[]]$Keys) {
+    foreach ($key in $Keys) {
+        $v=Get-CmsMapValue $Map $key -Optional
+        if ($v -is [System.Collections.IDictionary]) {
+            if ($v.Count -ne 0) { throw 'Custom CMS database transport options require manual review.' }
+        } elseif ($null -ne $v -and ($v -isnot [string] -or $v.Length -gt 0)) {
+            throw 'Custom CMS database transport options require manual review.'
+        }
+    }
+}
+
+function Read-DrupalDatabase([string]$Root) {
+    $sites=Join-Path $Root 'sites'
+    Assert-NoReparsePath $sites
+    if (-not (Test-Path -LiteralPath $sites -PathType Container)) { throw 'Drupal sites directory is missing.' }
+    if (Test-Path -LiteralPath (Join-Path $sites 'sites.php')) { throw 'Drupal multisite alias file present; identify the active site configuration manually.' }
+    $settings=@(Get-ChildItem -LiteralPath $sites -Directory -Force | ForEach-Object {
+        Assert-NoReparsePath $_.FullName
+        $f=Join-Path $_.FullName 'settings.php'
+        if (Test-Path -LiteralPath $f -PathType Leaf) { $f }
+    })
+    $default=Join-Path (Join-Path $sites 'default') 'settings.php'
+    if ($settings.Count -ne 1 -or $settings[0] -ine $default) { throw 'Drupal requires exactly one sites/default/settings.php; multisite or missing settings require manual review.' }
+    $tokens=Get-CmsPhpConfig $default
+    $connection=$null; $emptyInitialization=$false; $braceDepth=0
+    for ($i=3; $i -lt $tokens.Length; $i++) {
+        if ($tokens[$i] -ceq '{') { $braceDepth++ }
+        if ($tokens[$i] -ceq '}') { $braceDepth-- }
+        if ($tokens[$i] -imatch '^(endif|endfor|endforeach|endswitch|endwhile|goto)$') { throw 'Conditional Drupal settings require manual review.' }
+        if ($tokens[$i] -cne '$databases') { continue }
+        if ($braceDepth -ne 0 -or $tokens[$i-1] -cnotin @('php',';','}') -or $connection) {
+            throw 'Drupal database settings are conditional, duplicated, or overridden.'
+        }
+        $pos=$i+1
+        if ($tokens[$pos] -ceq '[') {
+            foreach ($part in @('default','default')) {
+                if ($tokens[$pos] -cne '[' -or $tokens[$pos+2] -cne ']' -or (Convert-PhpLiteral $tokens[$pos+1]) -cne $part) {
+                    throw 'Additional Drupal database connections or overrides require manual review.'
+                }
+                $pos+=3
+            }
+            if ($tokens[$pos] -cne '=') { throw 'Drupal database settings must be a literal assignment.' }
+            $pos++
+            $connection=Read-PhpMap $tokens ([ref]$pos)
+        } else {
+            if ($tokens[$pos] -cne '=') { throw 'Drupal database settings must be a literal assignment.' }
+            $pos++
+            $dbs=Read-PhpMap $tokens ([ref]$pos)
+            if ($dbs.Count -eq 0 -and -not $emptyInitialization) { $emptyInitialization=$true }
+            else {
+                if ($dbs.Count -ne 1) { throw 'Additional Drupal database connections require manual review.' }
+                $targets=Get-CmsMapValue $dbs 'default'
+                if ($targets -isnot [System.Collections.IDictionary] -or $targets.Count -ne 1) { throw 'Additional Drupal database targets require manual review.' }
+                $connection=Get-CmsMapValue $targets 'default'
+            }
+        }
+        if ($tokens[$pos] -cne ';') { throw 'Dynamic Drupal database configuration requires manual review.' }
+        $i=$pos
+    }
+    if (-not $connection) { throw 'Drupal primary database configuration could not be resolved.' }
+    Assert-DefaultCmsTransport $connection @('unix_socket','pdo','ssl','ssl_key','ssl_cert','ssl_ca','dsn','url')
+    return New-CmsMySqlDatabase 'Drupal' (Get-CmsMapValue $connection 'driver' -Text) (Get-CmsMapValue $connection 'database' -Text) (Get-CmsMapValue $connection 'username' -Text) (Get-CmsMapValue $connection 'password' -Text) (Get-CmsMapValue $connection 'host' -Text) (Get-CmsMapValue $connection 'port' -Optional)
+}
+
+function Read-OpenCartDatabase([string]$Path) {
+    $tokens=Get-CmsPhpConfig $Path
+    foreach ($token in $tokens) {
+        if ($token -imatch '^(if|else|elseif|switch|match|function|eval|goto|for|foreach|while|define_constant)$') {
+            throw 'Conditional OpenCart settings require manual review.'
+        }
+    }
+    foreach ($key in @('DB_SSL_KEY','DB_SSL_CERT','DB_SSL_CA','DB_SSL_CAPATH','DB_SSL_CIPHER','DB_SOCKET')) {
+        if (Get-CmsValue $tokens $key 'WordPress' -Optional) { throw 'Custom OpenCart database transport settings require manual review.' }
+    }
+    return New-CmsMySqlDatabase 'OpenCart' (Get-CmsValue $tokens 'DB_DRIVER' 'WordPress') (Get-CmsValue $tokens 'DB_DATABASE' 'WordPress') (Get-CmsValue $tokens 'DB_USERNAME' 'WordPress') (Get-CmsValue $tokens 'DB_PASSWORD' 'WordPress') (Get-CmsValue $tokens 'DB_HOSTNAME' 'WordPress') (Get-CmsValue $tokens 'DB_PORT' 'WordPress' -Optional -Numeric)
+}
+
+function Read-MagentoDatabase([string]$Root) {
+    $scopes=@([EnvironmentVariableTarget]::Process)
+    if ($env:OS -eq 'Windows_NT') { $scopes+=[EnvironmentVariableTarget]::Machine }
+    foreach ($scope in $scopes) {
+        foreach ($variableName in [Environment]::GetEnvironmentVariables($scope).Keys) {
+            if ($variableName -match '^MAGENTO_DC_(?:_OVERRIDE$|DB(?:__|$))') {
+                throw 'Magento database environment override detected; review the active deployment configuration.'
+            }
+        }
+    }
+    $tokens=Get-CmsPhpConfig (Join-Path $Root 'app/etc/env.php')
+    if ($tokens[3] -ine 'return') { throw 'Magento env.php must directly return a literal configuration array.' }
+    $pos=4; $config=Read-PhpMap $tokens ([ref]$pos)
+    if ($tokens[$pos] -cne ';' -or ($pos+1 -ne $tokens.Length -and ($pos+3 -ne $tokens.Length -or $tokens[$pos+1] -cne '?' -or $tokens[$pos+2] -cne '>'))) {
+        throw 'Additional Magento env.php code requires manual review.'
+    }
+    $db=Get-CmsMapValue $config 'db'
+    $connections=Get-CmsMapValue $db 'connection'
+    $null=Get-CmsMapValue $connections 'default'
+    foreach ($entry in $connections.GetEnumerator()) {
+        $connection=$entry.Value
+        Assert-DefaultCmsTransport $connection @('unix_socket','pdo','ssl','ssl_key','ssl_cert','ssl_ca','driver_options','dsn','url')
+        $model=Get-CmsMapValue $connection 'model' -Optional -Text
+        if ($model -and $model -cnotin @('mysql4','mysql')) { throw 'Magento database model is not supported.' }
+        $active=[string](Get-CmsMapValue $connection 'active' -Optional)
+        if ($active -in @('0','false')) {
+            if ($entry.Key -ceq 'default') { throw 'Magento default database is inactive; review connection routing.' }
+            continue
+        }
+        if ($active -and $active -notin @('1','true')) { throw 'Magento database activation setting requires manual review.' }
+        New-CmsMySqlDatabase 'Magento 2' 'mysql' (Get-CmsMapValue $connection 'dbname' -Text) (Get-CmsMapValue $connection 'username' -Text) (Get-CmsMapValue $connection 'password' -Text) (Get-CmsMapValue $connection 'host' -Text) (Get-CmsMapValue $connection 'port' -Optional)
+    }
+}
+
+function Get-CmsPlatform([string]$Root) {
+    $platforms=@(
+        if ((Test-Path -LiteralPath (Join-Path $Root 'wp-config.php') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Root 'wp-includes') -PathType Container)) { 'WordPress' }
+        if ((Test-Path -LiteralPath (Join-Path $Root 'configuration.php') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Root 'administrator') -PathType Container)) { 'Joomla' }
+        if ((Test-Path -LiteralPath (Join-Path $Root 'core/lib/Drupal.php') -PathType Leaf) -or
+            ((Test-Path -LiteralPath (Join-Path $Root 'includes/bootstrap.inc') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Root 'modules/system/system.module') -PathType Leaf))) { 'Drupal' }
+        if ((Test-Path -LiteralPath (Join-Path $Root 'system/startup.php') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Root 'catalog/controller') -PathType Container)) { 'OpenCart' }
+        if (Test-Path -LiteralPath (Join-Path $Root 'bin/magento') -PathType Leaf) { 'Magento 2' }
+        if ((Split-Path $Root -Leaf) -ieq 'pub') {
+            $parent=Split-Path $Root -Parent
+            if ($parent -and (Test-Path -LiteralPath (Join-Path $parent 'bin/magento') -PathType Leaf)) { 'Magento public root' }
+        }
+    )
+    if ($platforms.Count -gt 1) { throw 'Ambiguous CMS; multiple application markers exist.' }
+    if ($platforms.Count) { return $platforms[0] }
+}
+
 function Read-CmsDatabase([string]$Root) {
-    $wp = (Test-Path -LiteralPath (Join-Path $Root 'wp-config.php') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Root 'wp-includes') -PathType Container)
-    $joomla = (Test-Path -LiteralPath (Join-Path $Root 'configuration.php') -PathType Leaf) -and (Test-Path -LiteralPath (Join-Path $Root 'administrator') -PathType Container)
-    if ($wp -and $joomla) { throw 'Ambiguous CMS; both WordPress and Joomla markers exist.' }
-    $separatePort = $null
-    if ($wp) {
-        $platform = 'WordPress'; $t = Get-PhpTokens (Join-Path $Root 'wp-config.php')
-        $name = Get-CmsValue $t 'DB_NAME' $platform
-        $user = Get-CmsValue $t 'DB_USER' $platform
-        $password = Get-CmsValue $t 'DB_PASSWORD' $platform
-        $dbHost = Get-CmsValue $t 'DB_HOST' $platform
-    } elseif ($joomla) {
-        $platform = 'Joomla'; $t = Get-PhpTokens (Join-Path $Root 'configuration.php')
-        $driver = Get-CmsValue $t 'dbtype' $platform
-        if ($driver -notin @('mysql','mysqli','pdomysql')) { throw 'Joomla database driver is not supported.' }
-        $name = Get-CmsValue $t 'db' $platform
-        $user = Get-CmsValue $t 'user' $platform
-        $password = Get-CmsValue $t 'password' $platform
-        $dbHost = Get-CmsValue $t 'host' $platform
-        $separatePort = Get-CmsValue $t 'port' $platform -Optional -Numeric
-    } else { return }
+    $platform=Get-CmsPlatform $Root
+    if (-not $platform) { return }
+    $separatePort=$null; $driver='mysql'
+    switch ($platform) {
+        'Drupal' { return Read-DrupalDatabase $Root }
+        'OpenCart' {
+            Read-OpenCartDatabase (Join-Path $Root 'config.php')
+            $admin=Join-Path $Root 'admin/config.php'
+            if (Test-Path -LiteralPath $admin -PathType Leaf) { Read-OpenCartDatabase $admin }
+            return
+        }
+        'Magento 2' { return Read-MagentoDatabase $Root }
+        'Magento public root' { throw 'Magento IIS root is pub; the deployment configuration and application files are outside it. Use a dedicated backup plan for the Magento installation root.' }
+        'WordPress' {
+            $t=Get-PhpTokens (Join-Path $Root 'wp-config.php')
+            $name=Get-CmsValue $t 'DB_NAME' $platform
+            $user=Get-CmsValue $t 'DB_USER' $platform
+            $password=Get-CmsValue $t 'DB_PASSWORD' $platform
+            $dbHost=Get-CmsValue $t 'DB_HOST' $platform
+        }
+        'Joomla' {
+            $t=Get-PhpTokens (Join-Path $Root 'configuration.php')
+            $driver=Get-CmsValue $t 'dbtype' $platform
+            if ($driver -notin @('mysql','mysqli','pdomysql')) { throw 'Joomla database driver is not supported.' }
+            $name=Get-CmsValue $t 'db' $platform
+            $user=Get-CmsValue $t 'user' $platform
+            $password=Get-CmsValue $t 'password' $platform
+            $dbHost=Get-CmsValue $t 'host' $platform
+            $separatePort=Get-CmsValue $t 'port' $platform -Optional -Numeric
+        }
+        default { return }
+    }
+    New-CmsMySqlDatabase $platform $driver $name $user $password $dbHost $separatePort
+}
+
+function New-CmsMySqlDatabase([string]$Platform,[string]$Driver,[string]$Name,[string]$User,[string]$Password,[string]$DbHost,[string]$SeparatePort) {
+    if ($Driver -notin @('mysql','mysqli','pdomysql','pdo_mysql','mariadb','pdo')) {
+        throw "$Platform database driver is not supported; this CMS detector backs up MySQL/MariaDB only."
+    }
     $port = 3306
     $explicitPort = $false
-    if ($dbHost -match '^([A-Za-z0-9._-]+):(\d+)$') { $dbHost = $Matches[1]; $port = [int]$Matches[2]; $explicitPort = $true }
+    if ($dbHost -match '^([A-Za-z0-9._-]+):([0-9]+)$') {
+        $dbHost = $Matches[1]
+        if (-not [int]::TryParse($Matches[2],[ref]$port)) { throw 'Invalid database port.' }
+        $explicitPort = $true
+    }
     if ($separatePort) {
-        if ($separatePort -notmatch '^\d+$') { throw 'Invalid database port.' }
-        if ($explicitPort -and [int]$separatePort -ne $port) { throw 'Conflicting database ports.' }
-        $port = [int]$separatePort
+        $parsedPort=0
+        if ($separatePort -notmatch '^[0-9]+$' -or -not [int]::TryParse($separatePort,[ref]$parsedPort)) { throw 'Invalid database port.' }
+        if ($explicitPort -and $parsedPort -ne $port) { throw 'Conflicting database ports.' }
+        $port = $parsedPort
     }
     if ($dbHost -eq 'localhost') { $dbHost = '127.0.0.1' }
     if ($dbHost -notmatch '^[A-Za-z0-9._-]+$' -or $port -lt 1 -or $port -gt 65535 -or $name -notmatch '^[A-Za-z0-9_-]+$' -or -not $user) { throw 'Unsupported or invalid database connection settings.' }
@@ -402,10 +625,14 @@ function Get-ProviderHint([string]$Root) {
 }
 function Get-ApplicationPlan($Resolved,$Manager) {
     $root=$Resolved.Physical
-    $cms=Read-CmsDatabase $root
-    if ($cms) {
-        $cms | Add-Member NoteProperty Key ('mysql|'+$cms.Host.ToLowerInvariant()+'|'+$cms.Port+'|'+$cms.Name)
-        return [pscustomobject]@{Platform=$cms.Platform;Databases=@($cms)}
+    $cms=@(Read-CmsDatabase $root)
+    if ($cms.Count) {
+        $unique=New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+        foreach ($db in $cms) {
+            $key='mysql|'+$db.Host.ToLowerInvariant()+'|'+$db.Port+'|'+$db.Name
+            if (-not $unique.ContainsKey($key)) { $db | Add-Member NoteProperty Key $key; $unique.Add($key,$db) }
+        }
+        return [pscustomobject]@{Platform=$cms[0].Platform;Databases=@($unique.Values | Sort-Object Name)}
     }
     $web=Join-Path $root 'web.config'; $json=Join-Path $root 'appsettings.json'
     $connections=@{}; $webOverrides=@{}; $platform='Unknown'; $environment='Production'; $doc=$null
@@ -578,7 +805,9 @@ function Assert-FreeBytes([string]$Path,[long]$Minimum) {
     if (-not $drive -or $drive.FreeSpace -lt $Minimum) {throw 'Insufficient free space on backup drive.'}
 }
 function Test-WebsiteArchive([string]$Archive,$Resolved,$Plan,[string]$Stage) {
-    $required=@(switch ($Plan.Platform) {'WordPress' {'wp-config.php';'wp-includes\version.php'} 'Joomla' {'configuration.php';'administrator\index.php'}})
+    $required=@(switch ($Plan.Platform) {'WordPress' {'wp-config.php';'wp-includes\version.php'} 'Joomla' {'configuration.php';'administrator\index.php'} 'Drupal' {'sites\default\settings.php'} 'OpenCart' {
+        'config.php'; if (Test-Path -LiteralPath (Join-Path $Resolved.Physical 'admin/config.php') -PathType Leaf) {'admin\config.php'}
+    } 'Magento 2' {'app\etc\env.php'}})
     foreach ($name in @('web.config','.htaccess','.user.ini','appsettings.json','appsettings.Production.json')) {if (Test-Path -LiteralPath (Join-Path $Resolved.Physical $name) -PathType Leaf) {$required+=$name}}
     if ($required.Count) {
         $folder=Join-Path $Stage 'website-verify';New-Item -ItemType Directory -Path $folder | Out-Null
@@ -767,7 +996,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
         }
         $resultStatus=Get-ModeStatus $BackupMode
         $coverage=if ($DatabaseOnly) {'Discovered databases only; no website files or IIS export.'} elseif ($IISOnly) {'IIS configuration only; no website archive or database backups.'} elseif ($FilesOnly) {'Explicit local files and IIS only; databases not requested.'} elseif ($Plan.Platform -eq 'ReverseProxy') {'Local files and IIS only; upstream application excluded.'} elseif ($Plan.Platform -eq 'Static') {'Local static files and IIS only.'} else {'Local files, IIS and discovered databases; no cross-system snapshot.'}
-        $manifest=[ordered]@{Version='4.4';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
+        $manifest=[ordered]@{Version='4.5';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
         $mf=Join-Path (Join-Path $Dest 'Manifests') "v4-$stamp.json";if (Test-Path -LiteralPath $mf) {throw 'Manifest collision.'};$created.Add($mf)
         [IO.File]::WriteAllText($mf,($manifest | ConvertTo-Json -Depth 8),$Utf8);$committed=$true
         foreach ($key in $cachePending.Keys) {$script:DatabaseCache[$key]=$cachePending[$key]}
@@ -778,7 +1007,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
         if (-not $committed) {foreach ($f in $created) {Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue}}
         $failure=$_.Exception.Message
         if ($logReady) {try {Log ('BACKUP FAILED: '+$failure)} catch {}}
-        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.4';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
+        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.5';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
         throw
     } finally {if ($stageCreated -and $stage -and (Test-Path -LiteralPath $stage)) {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue};if ($locked) {$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
@@ -816,7 +1045,7 @@ function Write-CentralReport($Summary,[int]$Failures) {
     $reports=Join-Path $root 'Reports';Initialize-PrivateDirectory $reports
     $name='run-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.json'
     $report=Join-Path $reports $name
-    [IO.File]::WriteAllText($report,(@{Version='4.4';Mode=$BackupMode;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
+    [IO.File]::WriteAllText($report,(@{Version='4.5';Mode=$BackupMode;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
     Write-Host "Central report: $report"
 }
 function Show-CentralStatus {
@@ -865,7 +1094,7 @@ try {
     $principal=New-Object Security.Principal.WindowsPrincipal($identity)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run as Administrator or SYSTEM.'}
     if ($InteractiveRun) {
-        Write-Host "`n===== PD WEBSITE BACKUP V4.4 =====" -ForegroundColor Cyan
+        Write-Host "`n===== PD WEBSITE BACKUP V4.5 =====" -ForegroundColor Cyan
         Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
         $promptManager=New-Object Microsoft.Web.Administration.ServerManager
         try {

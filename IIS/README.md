@@ -1,4 +1,4 @@
-# PD Website Backup (IIS) — V4.4
+# PD Website Backup (IIS) — V4.5
 
 Standalone website and database backup utility for Windows IIS. It is separate from the allSQLbackup application and does not require building that application.
 
@@ -71,16 +71,19 @@ Use the wildcard only after reviewing discovery results. Explicitly schedule ind
 
 ## Supported discovery and backup
 
-- Joomla and WordPress: standard literal PHP configuration, without executing website PHP code.
+- Joomla and WordPress: standard literal PHP configuration.
+- [Drupal 7 and modern Drupal](https://www.drupal.org/docs/drupal-apis/database-api/database-configuration): single-site MySQL/MariaDB settings in `sites/default/settings.php`, including legacy `array(...)` and modern short arrays. Multiple site folders with settings, active `sites/sites.php`, additional database targets, and external includes are reported as unresolved.
+- [OpenCart](https://github.com/opencart/opencart/blob/master/upload/install/controller/startup/database.php): standard `DB_*` constants in `config.php` and, when present, `admin/config.php`. Identical database endpoints are backed up once. A renamed or separately deployed admin directory with its own database must be reviewed separately.
+- [Magento 2 / Adobe Commerce](https://experienceleague.adobe.com/en/docs/commerce-operations/configuration-guide/files/config-reference-envphp#db): active, literal MySQL/MariaDB connections in `app/etc/env.php` when the resolved IIS physical path is the installation root. If IIS points at `pub`, discovery reports unresolved rather than treating a public-files-only archive as a complete installation backup. Do not change the IIS document root to make this detector work.
 - ASP.NET Framework: explicit connection strings in configuration.
 - ASP.NET Core: explicit JSON configuration and supported IIS environment overrides.
 - SQL Server: native COPY_ONLY, CHECKSUM backups and RESTORE VERIFYONLY WITH CHECKSUM. The connected server's actual machine name is checked to determine whether it is local; an IP address is not automatically considered remote. A separate remote SQL host needs a different backup destination/agent strategy.
-- MySQL/MariaDB: compatible native dump tools.
+- MySQL/MariaDB: native dump tools for MySQL 5.7/8.0 and compatible MariaDB versions. Discovery of a connection does not validate its server version or credentials.
 - SQLite: online backup using sqlite3.
 - Recognized static sites and reverse proxies: local files and IIS configuration.
 - Multiple explicit databases per application; repeated database dumps can be reused within a run.
 
-Dynamic, encrypted or externally supplied connection strings may be unresolved. Do not assume an application has no database just because discovery finds none. Application database credentials must have the necessary backup permissions; Windows integrated authentication uses the account running the script.
+The script reads configuration as data; it does not execute PHP or load app code. Custom CMS database transports (for example sockets or client certificates), dynamic settings, and unsupported CMS drivers such as Drupal PostgreSQL are not guessed. Independently confirm environment-specific overrides with the site operator; these detectors do not execute the website to discover its effective runtime configuration. Dynamic, encrypted or externally supplied connection strings may be unresolved. Do not assume an application has no database just because discovery finds none. Application database credentials must have the necessary backup permissions; Windows integrated authentication uses the account running the script.
 
 ## Output and retention
 
@@ -123,5 +126,7 @@ Backups may contain credentials, application secrets and personal data. RAR arch
 IIS exports are not a complete server image: private SSL keys, all server-global settings and every individual file ACL are not guaranteed to be included. Online database and file backups are not an atomic snapshot. Test a complete restore in an isolated environment.
 
 ## Validation status
+
+V4.5 adds parser-only fixtures for Drupal 7/modern, OpenCart, Magento 2, rejected configurations, and WordPress, Joomla and .NET regressions. Run them with Windows PowerShell 5.1 using `.\Test-CmsDiscovery.ps1` from the IIS directory. They use synthetic configuration in temporary folders and do not start IIS, PHP, or a database client. On the target server, confirm `-DatabaseOnly -WhatIf` lists the expected database names and then test backup and restore before changing an existing schedule.
 
 V4.3 corrected the PowerShell connection-string builder property binding problem. Discovery has been tested on real IIS installations for standard Joomla, WordPress, ASP.NET Framework and ASP.NET Core applications, including multiple SQL Server databases. V4.4 adds DatabaseOnly and IISOnly and independent mode-specific retention/status. Windows PowerShell runtime, real backups and restores for the new modes still require target-server testing. A previous V2.1 WordPress/MySQL backup passed archive integrity and SQL extraction checks; that does not constitute a V4.3 restore test.
