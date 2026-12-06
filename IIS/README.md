@@ -1,4 +1,4 @@
-# PD Website Backup (IIS) — V4.3
+# PD Website Backup (IIS) — V4.4
 
 Standalone website and database backup utility for Windows IIS. It is separate from the allSQLbackup application and does not require building that application.
 
@@ -14,6 +14,16 @@ Standalone website and database backup utility for Windows IIS. It is separate f
 ## Quick start
 
 Copy BackupWebsite.ps1 to an administrator-controlled directory, for example C:\ProgramData\PDWebsiteBackup. Do not allow ordinary users or IIS application pools to modify this script, especially if scheduled as SYSTEM.
+
+### Interactive use (no arguments)
+
+```powershell
+.\BackupWebsite.ps1
+```
+
+The script lists IIS sites and discovered applications, prompts for comma-separated site names (or `*`), then the local backup path (Enter accepts `D:\backup`), and finally the backup mode: 1 = Full, 2 = FilesOnly, 3 = DatabaseOnly, 4 = IISOnly. It starts the selected backup after the last answer. Enter `Q` at a prompt to quit. This interactive mode is only enabled when no arguments are supplied. For unattended tasks always supply explicit site names and a backup path; do not use the interactive mode.
+
+### Command-line use
 
 Run discovery first:
 
@@ -33,11 +43,26 @@ Run an actual backup:
 
 The first argument accepts IIS site names and optional application/virtual-directory/subfolder paths. Quote comma-separated targets when invoking from Task Scheduler. The second argument is the backup root (default D:\backup).
 
-Other modes:
+## Backup modes
+
+| Mode | Website files | Databases | IIS configuration |
+|---|---|---|---|
+| Default (Full) | Yes | Yes, when detected | Yes |
+| `-FilesOnly` | Yes | No | Yes |
+| `-DatabaseOnly` | No | Yes | No |
+| `-IISOnly` | No | No | Yes |
+
+Modes are mutually exclusive. Use `-WhatIf` with any mode to inspect the plan. DatabaseOnly requires at least one explicitly discovered database and rejects unresolved connections; no empty successful backup is created. IISOnly does not archive site contents or read database connection strings. FilesOnly does not require database discovery.
+
+Examples:
 
 ```powershell
 .\BackupWebsite.ps1 '*' 'D:\backup'
 .\BackupWebsite.ps1 'example.com' 'D:\backup' -FilesOnly
+.\BackupWebsite.ps1 'example.com,example.org/app' 'D:\backup' -DatabaseOnly
+.\BackupWebsite.ps1 'example.com' 'D:\backup' -DatabaseOnly -WhatIf
+.\BackupWebsite.ps1 'example.com' 'D:\backup' -IISOnly
+.\BackupWebsite.ps1 -Status -DatabaseOnly
 .\BackupWebsite.ps1 -Status
 .\BackupWebsite.ps1 -Status -BackupBase 'D:\backup'
 ```
@@ -74,7 +99,7 @@ D:\backup\example.org\app\
 
 Archives are separate RAR files (RAR5 Best, recovery record 3%) with SHA256 sidecars. The script tests archives and records results in manifests and logs. Central V4 reports are under %ProgramData%\PDWebsiteBackup\Reports.
 
-Retention is 14 daily, 8 weekly and 6 monthly successful backup periods, with overlapping periods retained only once. Legacy V2/V3 archives are preserved by V4 retention. Inspect the first successful backup and subsequent retention runs before relying on automatic cleanup.
+Retention is independent for Full, FilesOnly, DatabaseOnly and IISOnly: 14 distinct daily, 8 weekly and 6 monthly successful backup periods, with overlapping periods retained only once. DatabaseOnly additionally retains every run within the 14 most recent successful backup days (useful for four-hour schedules); older weekly/monthly periods retain the newest run. Full and FilesOnly retain the existing V4 policy. Each mode has a separate last-status file and central status row; use -Status with a mode flag to filter. The 30-hour stale indicator applies only to Full; check AgeHours for custom schedules. Older failed reports with no recorded mode are shown as LegacyUnknown. Legacy V2/V3 archives are preserved by V4 retention. Inspect the first successful backup and subsequent retention runs before relying on automatic cleanup.
 
 ## Windows Task Scheduler
 
@@ -87,7 +112,7 @@ Create a daily task with an account that can access IIS, the backup destination 
 - Start when available.
 - If already running: do not start a new instance.
 
-The script itself does not create scheduled tasks. Avoid overlapping legacy and new tasks for the same website. Keep the existing working schedule until the new backup has passed an actual test.
+For independent schedules, append -DatabaseOnly (e.g. every four hours), -FilesOnly (e.g. nightly), or -IISOnly (e.g. weekly) to the arguments. All modes share the same per-site mutex: stagger their start times; overlapping runs for the same site are rejected rather than queued. The script itself does not create scheduled tasks. Avoid overlapping legacy and new tasks for the same website. Keep the existing working schedule until the new backup has passed an actual test.
 
 Exit code 0 indicates no reported failures; exit code 1 indicates at least one failure. Inspect last-status.json, the central report and the logs for details. Discovery exits with failure if any target remains unresolved.
 
@@ -99,4 +124,4 @@ IIS exports are not a complete server image: private SSL keys, all server-global
 
 ## Validation status
 
-V4.3 corrects the PowerShell connection-string builder property binding problem. Discovery has been tested on real IIS installations for standard Joomla, WordPress, ASP.NET Framework and ASP.NET Core applications, including multiple SQL Server databases. Actual V4.3 backup/restore operations still require end-to-end testing on the target server. A previous V2.1 WordPress/MySQL backup passed archive integrity and SQL extraction checks; that does not constitute a V4.3 restore test.
+V4.3 corrected the PowerShell connection-string builder property binding problem. Discovery has been tested on real IIS installations for standard Joomla, WordPress, ASP.NET Framework and ASP.NET Core applications, including multiple SQL Server databases. V4.4 adds DatabaseOnly and IISOnly and independent mode-specific retention/status. Windows PowerShell runtime, real backups and restores for the new modes still require target-server testing. A previous V2.1 WordPress/MySQL backup passed archive integrity and SQL extraction checks; that does not constitute a V4.3 restore test.

@@ -1,8 +1,10 @@
-﻿# PD Website Backup V4.3 - Windows PowerShell 5.1 (64-bit)
+﻿# PD Website Backup V4.4 - Windows PowerShell 5.1 (64-bit)
 # Usage: .\BackupWebsite.ps1 'site1,site2/subfolder' 'D:\backup'
+# No arguments: prompt for target sites, destination and backup mode.
 # Run as Administrator or SYSTEM. No scheduled tasks are created by this file.
 # -WhatIf and -Discover read IIS and configuration only; no database logins or writes.
-# -Status reads central V4 reports. -FilesOnly explicitly excludes databases.
+# -Status reads central V4 reports by mode. -FilesOnly includes files and IIS.
+# -DatabaseOnly includes databases only; -IISOnly includes IIS configuration only.
 # SQL Server: local service SID receives access only to its temporary DB directory.
 # Standard literal CMS settings and explicit .NET ConnectionStrings are supported.
 # This file never loads or executes PHP/.NET website code.
@@ -11,9 +13,12 @@
 param(
     [Parameter(Position=0)][string[]]$Sites = @(),
     [Parameter(Position=1)][string]$BackupBase = 'D:\backup',
-    [switch]$Discover, [switch]$WhatIf, [switch]$FilesOnly, [Alias('Status')][switch]$ShowStatus
+    [switch]$Discover, [switch]$WhatIf, [switch]$FilesOnly,
+    [switch]$DatabaseOnly, [switch]$IISOnly, [Alias('Status')][switch]$ShowStatus
 )
 $ErrorActionPreference = 'Stop'
+$BackupMode = 'Full'
+$InteractiveRun = ($PSBoundParameters.Count -eq 0)
 $DailyRetention = 14
 $WeeklyRetention = 8
 $MonthlyRetention = 6
@@ -116,7 +121,7 @@ function Resolve-IISWebsite([string]$Target, $Manager) {
     $physical = [Environment]::ExpandEnvironmentVariables($mapping.Physical)
     $tail = $urlPath.Substring($(if ($mapping.Virtual -eq '/') { 1 } else { $mapping.Virtual.Length })).Trim('/')
     if ($tail) { $physical = Join-Path $physical ($tail.Replace('/','\')) }
-    if ($physical -notmatch '^[A-Za-z]:\\') { throw 'Only local drive paths are supported in V4.3.' }
+    if ($physical -notmatch '^[A-Za-z]:\\') { throw 'Only local drive paths are supported in V4.4.' }
     $physical = [IO.Path]::GetFullPath($physical)
     Assert-NoReparsePath $physical
     if (-not (Test-Path -LiteralPath $physical -PathType Container)) { throw "Website directory not found: $physical" }
@@ -624,9 +629,12 @@ function Invoke-Retention([string]$Dest,[string]$Mode) {
         $stamp=$Matches[1];Assert-NoReparsePath $mf.FullName
         $m=Get-Content -LiteralPath $mf.FullName -Raw | ConvertFrom-Json
         if ($m.Status -ne $Mode -or $m.Timestamp -ne $stamp) {continue}
+        # Legacy V4 Full and FilesOnly statuses remain compatible. New modes have separate statuses.
+        if ($m.Mode -and (Get-ModeStatus ([string]$m.Mode)) -ne $Mode) {throw 'Backup mode/status mismatch; retention suspended.'}
         $date=[datetime]::ParseExact($stamp,'yyyyMMdd-HHmmss-fff',[Globalization.CultureInfo]::InvariantCulture)
         $paths=@(foreach ($a in $m.Archives) {
             if ($a.Folder -notin @('Database','Website','IIS') -or $a.Name -notmatch ('^[A-Za-z0-9._-]+-'+[regex]::Escape($stamp)+'\.rar$')) {throw 'Unexpected retention archive name.'}
+            if (($Mode -eq 'DATABASE_ONLY' -and $a.Folder -ne 'Database') -or ($Mode -eq 'IIS_ONLY' -and $a.Folder -ne 'IIS') -or ($Mode -eq 'FILES_ONLY' -and $a.Folder -eq 'Database')) {throw 'Unexpected archive category; retention suspended.'}
             $path=Join-Path (Join-Path $Dest $a.Folder) $a.Name
             Assert-NoReparsePath $path;Assert-NoReparsePath "$path.sha256"
             if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or -not (Test-Path -LiteralPath "$path.sha256" -PathType Leaf)) {throw 'Incomplete older backup; retention suspended.'}
@@ -637,7 +645,11 @@ function Invoke-Retention([string]$Dest,[string]$Mode) {
     })
     $keep=@{}
     foreach ($policy in @(@{K='Day';N=$DailyRetention},@{K='Week';N=$WeeklyRetention},@{K='Month';N=$MonthlyRetention})) {
-        foreach ($g in ($items | Group-Object -Property $policy.K | Sort-Object Name -Descending | Select-Object -First $policy.N)) {$keep[$g.Group[0].Manifest]=$true}
+        foreach ($g in ($items | Group-Object -Property $policy.K | Sort-Object Name -Descending | Select-Object -First $policy.N)) {
+            # Keep all intraday database-only runs during the daily retention window.
+            if ($Mode -eq 'DATABASE_ONLY' -and $policy.K -eq 'Day') {foreach ($entry in $g.Group) {$keep[$entry.Manifest]=$true}}
+            else {$keep[$g.Group[0].Manifest]=$true}
+        }
     }
     foreach ($item in $items) {
         if (-not $keep.ContainsKey($item.Manifest)) {
@@ -658,6 +670,24 @@ function Write-StatusFile([string]$Path,[string]$Json) {
         else {[IO.File]::Move($temp,$Path)}
     } finally {if (Test-Path -LiteralPath $temp) {Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue}}
 }
+function Get-ModeStatus([string]$Mode) {
+    switch ($Mode) {
+        'Full' {'SUCCESS'}
+        'FilesOnly' {'FILES_ONLY'}
+        'DatabaseOnly' {'DATABASE_ONLY'}
+        'IISOnly' {'IIS_ONLY'}
+        default {throw 'Invalid backup mode.'}
+    }
+}
+function Get-ModeStatusName([string]$Mode) {
+    switch ($Mode) {
+        'Full' {'last-status.json'}
+        'FilesOnly' {'last-files-only-status.json'}
+        'DatabaseOnly' {'last-database-only-status.json'}
+        'IISOnly' {'last-iis-only-status.json'}
+        default {throw 'Invalid backup mode.'}
+    }
+}
 function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
     $taskName='PD-Backup-'+$Resolved.Site;if ($Resolved.SubPath) {$taskName+='-'+$Resolved.SubPath.Replace('/','-')}
     $mutex=New-Object Threading.Mutex($false,('Global\PDWebsiteBackup-'+($taskName.ToLowerInvariant() -replace '[^a-zA-Z0-9_-]','_')))
@@ -669,14 +699,17 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
         Initialize-PrivateDirectory $Dest
         foreach ($f in @('Database','Website','IIS','Logs','Work','Manifests')) {Initialize-PrivateDirectory (Join-Path $Dest $f)}
         $log=Join-Path $Dest "Logs\v4-$stamp.log"
-        $statusName=if ($FilesOnly) {'last-files-only-status.json'} else {'last-status.json'}
+        $statusName=Get-ModeStatusName $BackupMode
         $statusFile=Join-Path $Dest $statusName;Assert-NoReparsePath $statusFile;$statusSafe=$true
         if (Test-Path -LiteralPath $log) {throw 'Log path collision.'}
         $logReady=$true
-        Log 'BACKUP STARTED'
+        Log "BACKUP STARTED ($BackupMode)"
         $stage=Join-Path (Join-Path $Dest 'Work') $stamp;Assert-NoReparsePath $stage;New-Item -ItemType Directory -Path $stage | Out-Null;$stageCreated=$true
-        $bytes=(Get-ChildItem -LiteralPath $Resolved.Physical -Recurse -File -Force | Measure-Object Length -Sum).Sum
-        Assert-FreeBytes $Dest (($MinFreeSpaceGB * 1GB)+2*$bytes)
+        Assert-FreeBytes $Dest ($MinFreeSpaceGB * 1GB)
+        if ($BackupMode -in @('Full','FilesOnly')) {
+            $bytes=(Get-ChildItem -LiteralPath $Resolved.Physical -Recurse -File -Force | Measure-Object Length -Sum).Sum
+            Assert-FreeBytes $Dest (($MinFreeSpaceGB * 1GB)+2*$bytes)
+        }
         $archives=New-Object 'System.Collections.Generic.List[object]'
         $cachePending=New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
         $idx=0
@@ -714,22 +747,27 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
             $archives.Add([pscustomobject]@{Folder='Database';Name=$name;Database=$db.Name;Engine=$dbInfo.Engine;ServerVersion=$dbInfo.Version;Bytes=(Get-Item -LiteralPath $arc).Length;SHA256=$hash;ReusedFrom=$reuse})
             $cachePending[$db.Key]=@{Path=(Join-Path (Join-Path $Dest 'Database') $name);Hash=$hash;Site=($Resolved.Site+'/'+$Resolved.SubPath);Info=$dbInfo}
         }
-        $name="website-files-$stamp.rar";$arc=Join-Path $stage $name
-        Log 'Creating website archive';New-Rar $arc $Resolved.Physical '*' -Recurse
-        Test-WebsiteArchive $arc $Resolved $Plan $stage
-        $archives.Add([pscustomobject]@{Folder='Website';Name=$name;Bytes=(Get-Item -LiteralPath $arc).Length;SHA256=(Get-FileHash -LiteralPath $arc).Hash})
-        $iis=Export-IISMetadata $Resolved $stage;$name="iis-config-$stamp.rar";$arc=Join-Path $stage $name
-        New-Rar $arc $iis '*' -Recurse
-        $archives.Add([pscustomobject]@{Folder='IIS';Name=$name;Bytes=(Get-Item -LiteralPath $arc).Length;SHA256=(Get-FileHash -LiteralPath $arc).Hash})
+        if ($BackupMode -in @('Full','FilesOnly')) {
+            $name="website-files-$stamp.rar";$arc=Join-Path $stage $name
+            Log 'Creating website archive';New-Rar $arc $Resolved.Physical '*' -Recurse
+            Test-WebsiteArchive $arc $Resolved $Plan $stage
+            $archives.Add([pscustomobject]@{Folder='Website';Name=$name;Bytes=(Get-Item -LiteralPath $arc).Length;SHA256=(Get-FileHash -LiteralPath $arc).Hash})
+        }
+        if ($BackupMode -ne 'DatabaseOnly') {
+            $iis=Export-IISMetadata $Resolved $stage;$name="iis-config-$stamp.rar";$arc=Join-Path $stage $name
+            New-Rar $arc $iis '*' -Recurse
+            $archives.Add([pscustomobject]@{Folder='IIS';Name=$name;Bytes=(Get-Item -LiteralPath $arc).Length;SHA256=(Get-FileHash -LiteralPath $arc).Hash})
+        }
+        if ($archives.Count -eq 0) {throw 'No archives produced for the requested mode.'}
         foreach ($a in $archives) {
             $file=Join-Path (Join-Path $Dest $a.Folder) $a.Name
             if ((Test-Path -LiteralPath $file) -or (Test-Path -LiteralPath "$file.sha256")) {throw 'Archive collision.'}
             Move-Item -LiteralPath (Join-Path $stage $a.Name) -Destination $file;$created.Add($file)
             $created.Add("$file.sha256");Set-Content -LiteralPath "$file.sha256" -Value ($a.SHA256+'  '+$a.Name) -Encoding ASCII
         }
-        $resultStatus=if ($FilesOnly) {'FILES_ONLY'} else {'SUCCESS'}
-        $coverage=if ($FilesOnly) {'Explicit local files and IIS only; databases not requested.'} elseif ($Plan.Platform -eq 'ReverseProxy') {'Local files and IIS only; upstream application excluded.'} elseif ($Plan.Platform -eq 'Static') {'Local static files and IIS only.'} else {'Local files, IIS and discovered databases; no cross-system snapshot.'}
-        $manifest=[ordered]@{Version='4.3';Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
+        $resultStatus=Get-ModeStatus $BackupMode
+        $coverage=if ($DatabaseOnly) {'Discovered databases only; no website files or IIS export.'} elseif ($IISOnly) {'IIS configuration only; no website archive or database backups.'} elseif ($FilesOnly) {'Explicit local files and IIS only; databases not requested.'} elseif ($Plan.Platform -eq 'ReverseProxy') {'Local files and IIS only; upstream application excluded.'} elseif ($Plan.Platform -eq 'Static') {'Local static files and IIS only.'} else {'Local files, IIS and discovered databases; no cross-system snapshot.'}
+        $manifest=[ordered]@{Version='4.4';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
         $mf=Join-Path (Join-Path $Dest 'Manifests') "v4-$stamp.json";if (Test-Path -LiteralPath $mf) {throw 'Manifest collision.'};$created.Add($mf)
         [IO.File]::WriteAllText($mf,($manifest | ConvertTo-Json -Depth 8),$Utf8);$committed=$true
         foreach ($key in $cachePending.Keys) {$script:DatabaseCache[$key]=$cachePending[$key]}
@@ -740,7 +778,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
         if (-not $committed) {foreach ($f in $created) {Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue}}
         $failure=$_.Exception.Message
         if ($logReady) {try {Log ('BACKUP FAILED: '+$failure)} catch {}}
-        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
+        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.4';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
         throw
     } finally {if ($stageCreated -and $stage -and (Test-Path -LiteralPath $stage)) {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue};if ($locked) {$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
@@ -778,7 +816,7 @@ function Write-CentralReport($Summary,[int]$Failures) {
     $reports=Join-Path $root 'Reports';Initialize-PrivateDirectory $reports
     $name='run-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.json'
     $report=Join-Path $reports $name
-    [IO.File]::WriteAllText($report,(@{Version='4.3';Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
+    [IO.File]::WriteAllText($report,(@{Version='4.4';Mode=$BackupMode;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
     Write-Host "Central report: $report"
 }
 function Show-CentralStatus {
@@ -791,14 +829,19 @@ function Show-CentralStatus {
         try {$report=Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json} catch {Write-Warning 'Unreadable central report.';continue}
         if ($report.BackupBase -ine $BackupBase) {continue}
         foreach ($r in $report.Sites) {
-            if (-not $latest.ContainsKey($r.Site)) {
+            $mode=if ($r.Mode) {[string]$r.Mode} elseif ($report.Mode) {[string]$report.Mode} elseif ($r.Status -eq 'FILES_ONLY') {'FilesOnly'} elseif ($r.Status -eq 'SUCCESS') {'Full'} else {'LegacyUnknown'}
+            if ($mode -notin @('Full','FilesOnly','DatabaseOnly','IISOnly','LegacyUnknown')) {continue}
+            if (($FilesOnly -or $DatabaseOnly -or $IISOnly) -and $mode -ne $BackupMode) {continue}
+            $reportKey=$r.Site+'|'+$mode
+            if (-not $latest.ContainsKey($reportKey)) {
                 $health=$r.Status;$age=[math]::Round(((Get-Date)-([datetimeoffset]::Parse([string]$report.Date).LocalDateTime)).TotalHours,1)
-                if ($health -eq 'SUCCESS' -and $r.Destination) {
-                    $sf=Join-Path $r.Destination 'last-status.json'
+                if ($mode -ne 'LegacyUnknown' -and $health -eq (Get-ModeStatus $mode) -and $r.Destination) {
+                    $expected=Get-ModeStatus $mode
+                    $sf=Join-Path $r.Destination (Get-ModeStatusName $mode)
                     try {
                         Assert-NoReparsePath $sf
                         $m=Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
-                        if ($m.Status -ne 'SUCCESS') {$health='LATEST SITE RUN FAILED'}
+                        if ($m.Status -ne $expected -or ($m.Mode -and $m.Mode -ne $mode)) {$health='LATEST SITE RUN FAILED'}
                         elseif ($m.Archives) {
                             foreach ($a in $m.Archives) {
                                 if ($a.Folder -notin @('Database','Website','IIS') -or $a.Name -notmatch '^[A-Za-z0-9._-]+\.rar$') {$health='INVALID MANIFEST';break}
@@ -807,13 +850,13 @@ function Show-CentralStatus {
                             }
                         } else {$health='NON-V4 STATUS'}
                     } catch {$health='STATUS UNAVAILABLE'}
-                    if ($health -eq 'SUCCESS' -and $age -gt 30) {$health='STALE'}
+                    if ($health -eq $expected -and $mode -eq 'Full' -and $age -gt 30) {$health='STALE'}
                 }
-                $latest[$r.Site]=[pscustomobject]@{Site=$r.Site;Status=$health;LastReport=$report.Date;AgeHours=$age;Destination=$r.Destination}
+                $latest[$reportKey]=[pscustomobject]@{Site=$r.Site;Mode=$mode;Status=$health;LastReport=$report.Date;AgeHours=$age;Destination=$r.Destination}
             }
         }
     }
-    $latest.Values | Sort-Object Site | Format-Table -AutoSize -Wrap
+    $latest.Values | Sort-Object Site,Mode | Format-Table -AutoSize -Wrap
 }
 # Main
 try {
@@ -821,6 +864,45 @@ try {
     $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
     $principal=New-Object Security.Principal.WindowsPrincipal($identity)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run as Administrator or SYSTEM.'}
+    if ($InteractiveRun) {
+        Write-Host "`n===== PD WEBSITE BACKUP V4.4 =====" -ForegroundColor Cyan
+        Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
+        $promptManager=New-Object Microsoft.Web.Administration.ServerManager
+        try {
+            Write-Host 'Available IIS sites and discovered applications:'
+            Get-IISDiscoveryTargets $promptManager | ForEach-Object {Write-Host "  $_"}
+        } finally {$promptManager.Dispose()}
+        do {
+            $answer=Read-Host 'Enter IIS site(s) or site/app, comma separated (* for all; Q to quit)'
+            if ($answer -eq 'Q') {exit 0}
+            $Sites=@($answer -split ',' | ForEach-Object {$_.Trim()} | Where-Object {$_})
+            if (-not $Sites.Count) {Write-Warning 'Enter at least one target.'}
+        } until ($Sites.Count)
+        do {
+            $answer=Read-Host 'Enter local backup path [D:\backup] (Q to quit)'
+            if ($answer -eq 'Q') {exit 0}
+            $BackupBase=if ([string]::IsNullOrWhiteSpace($answer)) {'D:\backup'} else {$answer.Trim()}
+            $validPath=$BackupBase -match '^[A-Za-z]:\\'
+            if ($validPath) {
+                try {$BackupBase=[IO.Path]::GetFullPath($BackupBase);Assert-NoReparsePath $BackupBase} catch {$validPath=$false}
+            }
+            if (-not $validPath) {Write-Warning 'Enter a valid absolute local path without reparse points.'}
+        } until ($validPath)
+        Write-Host "`n1. Full: website files + databases + IIS"
+        Write-Host '2. FilesOnly: website files + IIS'
+        Write-Host '3. DatabaseOnly: databases only'
+        Write-Host '4. IISOnly: IIS configuration only'
+        do {
+            $choice=Read-Host 'Choose backup mode (1-4; Q to quit)'
+            if ($choice -eq 'Q') {exit 0}
+            if ($choice -notin @('1','2','3','4')) {Write-Warning 'Choose 1, 2, 3 or 4.'}
+        } until ($choice -in @('1','2','3','4'))
+        $FilesOnly=($choice -eq '2')
+        $DatabaseOnly=($choice -eq '3')
+        $IISOnly=($choice -eq '4')
+    }
+    if (@(@($FilesOnly,$DatabaseOnly,$IISOnly) | Where-Object {$_}).Count -gt 1) {throw 'Choose only one of -FilesOnly, -DatabaseOnly or -IISOnly.'}
+    $BackupMode=if ($FilesOnly) {'FilesOnly'} elseif ($DatabaseOnly) {'DatabaseOnly'} elseif ($IISOnly) {'IISOnly'} else {'Full'}
     if ($BackupBase -notmatch '^[A-Za-z]:\\') {throw 'BackupBase must be an absolute local path.'}
     $BackupBase=[IO.Path]::GetFullPath($BackupBase);Assert-NoReparsePath $BackupBase
     if ($ShowStatus) {Show-CentralStatus;exit 0}
@@ -851,8 +933,12 @@ try {
                 $dest=[IO.Path]::GetFullPath($dest);$src=$r.Physical.TrimEnd('\')+'\';$dst=$dest.TrimEnd('\')+'\'
                 if ($src.StartsWith($dst,[StringComparison]::OrdinalIgnoreCase) -or $dst.StartsWith($src,[StringComparison]::OrdinalIgnoreCase)) {throw 'Source and backup paths overlap.'}
                 Assert-NoReparsePath $dest
-                Assert-NoReparseTree $r.Physical
-                if ($FilesOnly) {$plan=[pscustomobject]@{Platform='Explicit files only';Databases=@()}} else {$plan=Get-ApplicationPlan $r $manager}
+                if ($BackupMode -ne 'IISOnly') {Assert-NoReparseTree $r.Physical}
+                if ($FilesOnly -or $IISOnly) {
+                    $platform=if ($IISOnly) {'Explicit IIS only'} elseif ((Test-Path -LiteralPath (Join-Path $r.Physical 'wp-config.php')) -and (Test-Path -LiteralPath (Join-Path $r.Physical 'wp-includes') -PathType Container)) {'WordPress'} elseif ((Test-Path -LiteralPath (Join-Path $r.Physical 'configuration.php')) -and (Test-Path -LiteralPath (Join-Path $r.Physical 'administrator') -PathType Container)) {'Joomla'} else {'Explicit files only'}
+                    $plan=[pscustomobject]@{Platform=$platform;Databases=@()}
+                } else {$plan=Get-ApplicationPlan $r $manager}
+                if ($DatabaseOnly -and -not @($plan.Databases).Count) {throw 'No explicit database found for DatabaseOnly mode.'}
                 $names=(@($plan.Databases | ForEach-Object {
                     if ($_.Engine -eq 'MySQL') {"MySQL/MariaDB:$($_.Name)@$($_.Host):$($_.Port)"}
                     elseif ($_.Engine -eq 'SQLServer') {"SQLServer:$($_.Name)@$($_.Server)"}
@@ -862,9 +948,9 @@ try {
                 Write-Host "IIS application pool: $($r.Pool)"
                 if ($r.PhpHandlers.Count) {Write-Host "PHP handler candidates (IIS order): $($r.PhpHandlers.Count); first: $($r.PhpHandlers[0])"}
                 if ($plan.Issues -and $plan.Issues.Count) {throw ($plan.Issues -join ' | ')}
-                if ($Discover -or $WhatIf) {$resultStatus='PLAN'} else {Invoke-SiteBackup $r $plan $dest;$resultStatus=if ($FilesOnly) {'FILES_ONLY'} else {'SUCCESS'}}
-                $summary+=[pscustomobject]@{Site=$target;Platform=$plan.Platform;Databases=$names;Status=$resultStatus;Destination=$dest}
-            } catch {$failed++;Write-Warning "$target : $($_.Exception.Message)";$summary+=[pscustomobject]@{Site=$target;Platform=if ($plan) {$plan.Platform} else {'Unresolved'};Databases=if ($plan) {$names} else {''};Status=if ($Discover -or $WhatIf) {'UNRESOLVED'} else {'FAILED'};Destination=$dest;Reason=$_.Exception.Message}}
+                if ($Discover -or $WhatIf) {$resultStatus='PLAN'} else {Invoke-SiteBackup $r $plan $dest;$resultStatus=Get-ModeStatus $BackupMode}
+                $summary+=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=$plan.Platform;Databases=$names;Status=$resultStatus;Destination=$dest}
+            } catch {$failed++;Write-Warning "$target : $($_.Exception.Message)";$summary+=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=if ($plan) {$plan.Platform} else {'Unresolved'};Databases=if ($plan) {$names} else {''};Status=if ($Discover -or $WhatIf) {'UNRESOLVED'} else {'FAILED'};Destination=$dest;Reason=$_.Exception.Message}}
         }
     } finally {$manager.Dispose()}
     $summary | Format-Table -AutoSize -Wrap
