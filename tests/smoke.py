@@ -81,12 +81,13 @@ with tempfile.TemporaryDirectory() as directory:
             assert re.search(rb'<option[^>]*value="rar"[^>]*disabled=', new_job)
             csrf = re.search(rb'name="__RequestVerificationToken"[^>]+value="([^"]+)"', new_job)
             assert csrf, new_job
-            _, windows_auth_form = request("/Jobs/Create?handler=Discover", {
+            status, windows_auth_form = request("/Jobs/Create", {
                 "__RequestVerificationToken": csrf.group(1).decode(),
                 "Form.Engine": "sqlserver", "Form.Host": "127.0.0.1", "Form.Port": 1,
                 "Form.Integrated": "true", "Form.Password": "unused-db-password",
                 "Form.DestinationKind": "share", "Form.DestinationPassword": "unused-smb-password",
             }, encoded_form=True)
+            assert status == 200 and b"Enter a job name" in windows_auth_form
             assert len(re.findall(rb"<label[^>]*data-db-credentials[^>]*hidden=", windows_auth_form)) == 2
             assert not re.search(rb"<label[^>]*data-destination-credentials[^>]*hidden=", windows_auth_form)
             assert b"unused-db-password" not in windows_auth_form and b"unused-smb-password" not in windows_auth_form
