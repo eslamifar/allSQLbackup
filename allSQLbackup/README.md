@@ -39,3 +39,7 @@ On Windows the encrypted job store's keys are protected with machine DPAPI; keep
 4. Repeat on Windows with both engines and the actual SMB/explicit FTPS server before approval. The scheduler evaluates the current minute only; a downtime window can miss a slot, so keep the old jobs until monitored cutover. No archive is deleted by a retention policy.
 
 Lab credentials are never placed on the MySQL command line. The MySQL client uses a short-lived plaintext options file in the protected data directory, deleted after the run and after a process restart. Do not reuse the preview as a general network-management service.
+
+## Test scope
+
+The Windows/Linux workflow builds the branch and runs synthetic checks, including access control and a refused database connection. It does not install the Windows Service or connect to a real SQL Server, MySQL, QNAP or FTP deployment. Treat those paths as pending VM acceptance.
