@@ -20,7 +20,7 @@ public sealed class BackupStorageTests
             var store = new JobStore(paths, protector);
             var job = store.Add(BackupRulesTests.Example(root));
             Assert.IsFalse(job.Enabled);
-            StringAssert.DoesNotContain(File.ReadAllText(Path.Combine(root, "jobs.protected")), "synthetic-secret");
+            Assert.IsFalse(File.ReadAllText(Path.Combine(root, "jobs.protected")).Contains("synthetic-secret", StringComparison.Ordinal));
             Assert.AreEqual(job.Id, store.List().Single().Id);
         }
         finally
