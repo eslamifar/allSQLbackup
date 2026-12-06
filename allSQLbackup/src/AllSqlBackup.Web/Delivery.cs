@@ -76,10 +76,17 @@ public sealed class Delivery(IConfiguration config)
             await using (var output = await upload.GetRequestStreamAsync()) await source.CopyToAsync(output,token);
             using var uploaded = await upload.GetResponseAsync();
         }
-        var size = Request(WebRequestMethods.Ftp.GetFileSize);
-        using (token.Register(size.Abort))
-        using (var sizeResult = (FtpWebResponse)await size.GetResponseAsync())
-            if (sizeResult.ContentLength != len) throw new IOException("FTP destination size check failed.");
+        var download = Request(WebRequestMethods.Ftp.DownloadFile);
+        byte[] sourceHash;
+        await using (var source = File.OpenRead(archive)) sourceHash = await SHA256.HashDataAsync(source,token);
+        using (token.Register(download.Abort))
+        using (var downloaded = await download.GetResponseAsync())
+        await using (var received = downloaded.GetResponseStream())
+        {
+            var receivedHash = await SHA256.HashDataAsync(received,token);
+            if (!CryptographicOperations.FixedTimeEquals(sourceHash,receivedHash))
+                throw new IOException("FTP destination checksum mismatch.");
+        }
         var rename = Request(WebRequestMethods.Ftp.Rename);
         rename.RenameTo = leaf;
         using (token.Register(rename.Abort))

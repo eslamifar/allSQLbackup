@@ -7,7 +7,7 @@ A small ASP.NET Core/.NET 10 web panel and background worker in one process, ins
 | Connect and discover databases; SQL Server full/copy-only and MySQL logical full | SQL differential/log chains, point-in-time recovery, other engines |
 | Select databases, daily local times and time zone; test manually; jobs save paused | Persistence of queued jobs across shutdown, missed-run catch-up, multi-user access |
 | Native ZIP or installed licensed RAR; local folder, SMB/UNC (QNAP), FTP/explicit FTPS | SFTP, backup encryption at the archive layer, automatic retention/deletion |
-| SQL checksum/VERIFYONLY, SMB/local destination SHA-256, FTP remote size before rename, last run | Isolated restore automation, email and ongoing monitoring |
+| SQL checksum/VERIFYONLY, SMB/local destination SHA-256, FTP round-trip SHA-256 before rename, last run | Isolated restore automation, email and ongoing monitoring |
 
 Reference: [SQLBackupAndFTP schedule](https://sqlbackupandftp.com/docs/docs/job-settings/backup-job/scheduler/) and [supported storage](https://sqlbackupandftp.com/support). This project is independent, not a clone.
 
@@ -29,7 +29,7 @@ Open http://127.0.0.1:5817/ on the same host and enter the token in the private 
 
 Publish with `dotnet publish .\src\AllSqlBackup.Web -c Release -r win-x64 --self-contained false`. Use a supported Windows test VM with current .NET 10 ASP.NET Core runtime, and copy published files to an admin-controlled folder under Program Files. From elevated Windows PowerShell 5.1 use the companion `tools/windows/Install-AllSqlBackup.ps1` with that directory and the credential of a preprovisioned, dedicated service account granted Log on as a service. Do not run it as a domain admin. It creates a private ProgramData directory and starts the service. Check SCM and Application event log if the first start fails. Existing data or service registration is never overwritten by the script.
 
-On Windows the encrypted job store's keys are protected with machine DPAPI; keep the directory ACL narrow. On non-Windows, only use dev fixtures: persistent keys rely on directory permissions. FTP does not send plaintext credentials unless legacy FTP is explicitly enabled; prefer FTPS on port 21, or SMB under the service identity. Do not put credentials in the share path. FTP verification is size only; SMB and local copies are compared by SHA-256 before publication. Correct destination ACLs and archive encryption are external requirements in this preview.
+On Windows the encrypted job store's keys are protected with machine DPAPI; keep the directory ACL narrow. On non-Windows, only use dev fixtures: persistent keys rely on directory permissions. FTP does not send plaintext credentials unless legacy FTP is explicitly enabled; prefer FTPS on port 21, or SMB under the service identity. Do not put credentials in the share path. Local and SMB destinations are read back for SHA-256 before publication. For FTP/FTPS, the client streams the uploaded temporary file back for the same check, so the destination account needs upload, read and rename permissions. Correct destination ACLs and archive encryption are external requirements in this preview.
 
 ## First lab job
 
@@ -42,4 +42,4 @@ Lab credentials are never placed on the MySQL command line. The MySQL client use
 
 ## Test scope
 
-The Windows/Linux workflow builds the branch and runs synthetic checks, including access control and a refused database connection. It does not install the Windows Service or connect to a real SQL Server, MySQL, QNAP or FTP deployment. Treat those paths as pending VM acceptance.
+The Windows/Linux workflow builds the branch and runs synthetic checks, including access control and a refused database connection. A separate local plain FTP fixture exercised upload, read-back and rename. This does not install the Windows Service or connect to a real SQL Server, MySQL, QNAP or FTPS deployment. Treat those paths as pending VM acceptance.
