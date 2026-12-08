@@ -71,6 +71,62 @@ try {
     Remove-Item -LiteralPath (Join-Path (Join-Path $dest $archive.Folder) $archive.Name)
     if ((Show-CentralStatus | Out-String) -notmatch 'MISSING ARCHIVE') {throw 'Status did not detect a missing partial archive.'}
 
+
+    # A one-off local SQL exclusion is explicit, never hides the PARTIAL result, and never prunes.
+    $localDbs=@('keep','omit-one','omit-two' | ForEach-Object {
+        [pscustomobject]@{Engine='SQLServer';Name=$_;Key=('fixture-'+$_);RequiresLocalSharedMemory=$true}
+    })
+    $explicit=[pscustomobject]@{Platform='ASP.NET Framework';Databases=$localDbs}
+    Assert-Rejected { Set-ExplicitLocalSqlExclusions $explicit 'omit-*' } 'without wildcards'
+    Assert-Rejected { Set-ExplicitLocalSqlExclusions $explicit 'omit-one,unknown' } 'uniquely match'
+    Assert-Rejected { Set-ExplicitLocalSqlExclusions $explicit 'keep,omit-one,omit-two' } 'must remain'
+    if ($explicit.Databases.Count -ne 3) {throw 'Rejected exclusion modified the backup plan.'}
+    Set-ExplicitLocalSqlExclusions $explicit 'omit-one,omit-two'
+    if ($explicit.Databases.Count -ne 1 -or $explicit.Databases[0].Name -ne 'keep' -or
+        (Get-SiteResultStatus 'Full' $explicit) -ne 'PARTIAL' -or
+        (Get-DatabaseCoverageWarning $explicit) -notmatch 'omit-one, omit-two') {throw 'Exclusions did not mark limited coverage.'}
+    function New-SqlServerBackup($Db,$File) {
+        if ($Db.Name -ne 'keep') {throw 'Excluded database reached backup executor.'}
+        [IO.File]::WriteAllText($File,'synthetic SQL backup')
+        return [pscustomobject]@{Engine='SQLServer';Version='16.0'}
+    }
+    function Invoke-Checked([string]$Exe,[string[]]$Arguments) {
+        if ($Arguments[0] -ne 'e') {throw 'Unexpected native operation in fixture.'}
+        [IO.File]::WriteAllText((Join-Path (Get-Location).Path 'database.bak'),'synthetic SQL backup')
+    }
+    $excludedDest=Join-Path $root 'backup-with-exclusions'
+    Invoke-SiteBackup $resolved $explicit $excludedDest
+    $excludedStatus=Get-Content -LiteralPath (Join-Path $excludedDest 'last-status.json') -Raw | ConvertFrom-Json
+    if ($excludedStatus.Status -ne 'PARTIAL' -or $excludedStatus.Retention -ne 'SKIPPED_PARTIAL' -or
+        $excludedStatus.Reason -notmatch 'omit-one, omit-two' -or
+        ($excludedStatus.Archives.Folder -join ',') -ne 'Database,Website,IIS') {throw 'Excluded run did not publish the correct archives/status.'}
+
+
+    # A complete local catalog can distinguish absent databases from present but inaccessible ones.
+    function Get-AuthoritativeLocalSqlCatalog($Target) {
+        if ($script:CatalogUnavailable) { throw 'Fixture cannot read catalog.' }
+        return $script:CatalogFixture
+    }
+    $planForCatalog=[pscustomobject]@{Platform='ASP.NET Framework';Databases=$localDbs}
+    $script:CatalogUnavailable=$false
+    $script:CatalogFixture=$null
+    Set-LocalSqlCatalogCoverage $planForCatalog
+    if ($planForCatalog.Databases.Count -ne 3) {throw 'Restricted catalog was treated as complete.'}
+    $script:CatalogUnavailable=$true
+    Set-LocalSqlCatalogCoverage $planForCatalog
+    if ($planForCatalog.Databases.Count -ne 3) {throw 'Catalog failure was treated as absence.'}
+    $script:CatalogUnavailable=$false
+    $script:CatalogFixture=[pscustomobject]@{Names=@('master','keep','omit-two')}
+    Set-LocalSqlCatalogCoverage $planForCatalog
+    if (($planForCatalog.Databases.Name -join ',') -ne 'keep,omit-two' -or
+        (Get-DatabaseCoverageWarning $planForCatalog) -notmatch 'catalog: omit-one' -or
+        (Get-SiteResultStatus 'Full' $planForCatalog) -ne 'PARTIAL') {throw 'Catalog exclusion lost present databases or its warning.'}
+    $script:CatalogFixture=[pscustomobject]@{Names=@('master')}
+    Set-LocalSqlCatalogCoverage $planForCatalog
+    if ($planForCatalog.Databases.Count -ne 0 -or (Get-SiteResultStatus 'Full' $planForCatalog) -ne 'PARTIAL') {
+        throw 'Full no longer falls back to files/IIS if all known SQL databases are absent.'
+    }
+
     # Mixed .NET configuration keeps independent resolved jobs in Full, but is rejected in DatabaseOnly.
     $mixedSite=Join-Path $root 'mixed'
     $null=New-Item -ItemType Directory -Path $mixedSite
