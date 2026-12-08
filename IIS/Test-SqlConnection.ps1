@@ -50,4 +50,39 @@ if (($results.Database -join ',') -ne 'bad,ok,wrong-server' -or
     $results[2].Reason -ne 'Fixture server mismatch' -or $script:Disposed -ne 2) {
     throw 'SQL probe did not isolate failures or dispose all opened connections.'
 }
-Write-Host 'SQL connection diagnostic fixtures passed.'
+
+function New-LocalSqlFixture([string]$Server,[string]$Extra='') {
+    [pscustomobject]@{Engine='SQLServer';Name='fixture';Server=$Server;IntegratedSecurity=$false;RequiresLocalSharedMemory=$false;Key='original';
+        Connection="Server=$Server;Database=fixture;User ID=fixture-user;Password=fixture-secret;Encrypt=True;$Extra"}
+}
+
+$original=New-LocalSqlFixture '.'
+$sourceConnection=$original.Connection
+$plan=[pscustomobject]@{Databases=@($original)}
+Set-LocalSqlWindowsAuth $plan 'WEBHOST'
+$b=New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+[System.Data.SqlClient.SqlConnectionStringBuilder].GetProperty('ConnectionString').SetValue($b,$original.Connection,$null)
+if ($b.psbase.DataSource -ne 'lpc:WEBHOST' -or $b.psbase.InitialCatalog -ne 'fixture' -or
+    -not $b.psbase.IntegratedSecurity -or $b.psbase.TrustServerCertificate -or $b.psbase.Encrypt -or
+    $b.psbase.UserID -or $b.psbase.Password -or -not $original.RequiresLocalSharedMemory -or
+    -not $original.IntegratedSecurity -or $original.Key -eq 'original') {
+    throw 'Unsafe or incorrect local Windows-authentication connection.'
+}
+
+foreach ($unsupported in @('remote.example','tcp:localhost','.\SQLEXPRESS','localhost,1433')) {
+    $good=New-LocalSqlFixture '.'
+    $bad=New-LocalSqlFixture $unsupported
+    $rejected=$false
+    try { Set-LocalSqlWindowsAuth ([pscustomobject]@{Databases=@($good,$bad)}) 'WEBHOST' } catch {
+        if ($_.Exception.Message -notlike '*local default-instance aliases*') { throw }
+        $rejected=$true
+    }
+    if (-not $rejected -or $good.Connection -ne $sourceConnection) { throw 'A remote or named target was not rejected atomically.' }
+}
+$failover=New-LocalSqlFixture '.' 'Failover Partner=other;'
+try {
+    Set-LocalSqlWindowsAuth ([pscustomobject]@{Databases=@($failover)}) 'WEBHOST'
+    throw 'Expected failover configuration rejection.'
+} catch { if ($_.Exception.Message -notlike '*does not support a configured SQL failover partner*') { throw } }
+
+Write-Host 'SQL connection and local Windows authentication fixtures passed.'
