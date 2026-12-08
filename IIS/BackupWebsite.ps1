@@ -1,10 +1,12 @@
-﻿# PD Website Backup V4.8 - Windows PowerShell 5.1 (64-bit)
+﻿# PD Website Backup V4.9 - Windows PowerShell 5.1 (64-bit)
 # Usage: .\BackupWebsite.ps1 'site1,site2/subfolder' 'D:\backup'
 # No arguments: prompt for target sites, destination and backup mode.
 # Run as Administrator or SYSTEM. No scheduled tasks are created by this file.
 # -WhatIf and -Discover read IIS and configuration only; no database logins or writes.
 # -TestSqlConnection opens discovered SQL Server connections without writing backups or reports.
 # -LocalSqlWindowsAuth opts named targets into same-host default-instance SQL over Shared Memory.
+# -ExcludeLocalSqlDatabase explicitly omits named SQL databases from one local site run; Full reports PARTIAL.
+# Full and connection tests in local SQL mode can omit catalog-confirmed absent databases.
 # -Status reads central V4 reports by mode. -FilesOnly includes files and IIS.
 # -DatabaseOnly includes databases only; -IISOnly includes IIS configuration only.
 # SQL Server: local service SID receives access only to its temporary DB directory.
@@ -17,7 +19,8 @@ param(
     [Parameter(Position=1)][string]$BackupBase = 'D:\backup',
     [switch]$Discover, [switch]$WhatIf, [switch]$FilesOnly,
     [switch]$DatabaseOnly, [switch]$IISOnly, [Alias('Status')][switch]$ShowStatus,
-    [switch]$TestSqlConnection, [switch]$LocalSqlWindowsAuth
+    [switch]$TestSqlConnection, [switch]$LocalSqlWindowsAuth,
+    [string[]]$ExcludeLocalSqlDatabase = @()
 )
 $ErrorActionPreference = 'Stop'
 $BackupMode = 'Full'
@@ -124,7 +127,7 @@ function Resolve-IISWebsite([string]$Target, $Manager) {
     $physical = [Environment]::ExpandEnvironmentVariables($mapping.Physical)
     $tail = $urlPath.Substring($(if ($mapping.Virtual -eq '/') { 1 } else { $mapping.Virtual.Length })).Trim('/')
     if ($tail) { $physical = Join-Path $physical ($tail.Replace('/','\')) }
-    if ($physical -notmatch '^[A-Za-z]:\\') { throw 'Only local drive paths are supported in V4.8.' }
+    if ($physical -notmatch '^[A-Za-z]:\\') { throw 'Only local drive paths are supported in V4.9.' }
     $physical = [IO.Path]::GetFullPath($physical)
     Assert-NoReparsePath $physical
     if (-not (Test-Path -LiteralPath $physical -PathType Container)) { throw "Website directory not found: $physical" }
@@ -766,6 +769,31 @@ function Get-SiteBackupPlan($Resolved,$Manager,[string]$Mode,[switch]$DiscoveryO
     return $plan
 }
 
+function Set-ExplicitLocalSqlExclusions($Plan,[string[]]$ExcludedNames,[switch]$CatalogConfirmed) {
+    $names=if ($CatalogConfirmed) { @($ExcludedNames) } else { @($ExcludedNames | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() }) }
+    if (-not @($names).Count -or (-not $CatalogConfirmed -and @($names | Where-Object {$_ -notmatch '^[A-Za-z0-9][A-Za-z0-9._ -]{0,127}
+        throw 'Supply exact, nonempty database names without wildcards for -ExcludeLocalSqlDatabase.'
+    }
+    $excluded=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($name in $names) {
+        $matches=@($Plan.Databases | Where-Object { $_.Engine -eq 'SQLServer' -and $_.RequiresLocalSharedMemory -and $_.Name -ceq $name })
+        if (($matches.Count -eq 0 -or (-not $CatalogConfirmed -and $matches.Count -ne 1)) -or -not $excluded.Add($name)) {
+            throw 'Each excluded name must uniquely match one discovered local SQL Server database.'
+        }
+    }
+    $remaining=@($Plan.Databases | Where-Object {
+        $_.Engine -ne 'SQLServer' -or -not $_.RequiresLocalSharedMemory -or -not $excluded.Contains($_.Name)
+    })
+    if (-not @($remaining | Where-Object {$_.Engine -eq 'SQLServer' -and $_.RequiresLocalSharedMemory}).Count) {
+        throw 'At least one discovered local SQL Server database must remain.'
+    }
+    $Plan.Databases=$remaining
+    $prefix=if ($CatalogConfirmed) {'Not present in the local SQL Server catalog: '} else {'Explicitly excluded SQL Server databases for this run: '}
+    $warning=$prefix+($names -join ', ')+'.'
+    $issues=@($Plan.Issues | Where-Object {$_}) + @($warning)
+    $Plan | Add-Member -NotePropertyName Issues -NotePropertyValue $issues -Force
+}
+
 function Get-DatabaseCoverageWarning($Plan) {
     if (-not $Plan.Issues) { return }
     $coverage=if (@($Plan.Databases).Count) {'Only the resolved databases are included.'}
@@ -908,6 +936,48 @@ function Get-SqlBackupConnectionIdentity($Connection,$Db) {
         throw 'Local mode requires Shared Memory on the default instance; backup refused.'
     }
     return [pscustomobject]@{Instance=$instance;Version=$version}
+}
+
+function Get-AuthoritativeLocalSqlCatalog($Target) {
+    $b=New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    [System.Data.SqlClient.SqlConnectionStringBuilder].GetProperty('ConnectionString').SetValue($b,$Target.Connection,$null)
+    $b['Initial Catalog']='master'
+    $db=[pscustomobject]@{Name='master';Connection=$b.psbase.ConnectionString;IntegratedSecurity=$true;RequiresLocalSharedMemory=$true}
+    $connection=Open-SqlBackupConnection $db
+    try {
+        $null=Get-SqlBackupConnectionIdentity $connection $db
+        $query=$connection.CreateCommand()
+        try {
+            # Offline catalogs can be invisible without a permission that guarantees visibility.
+            $query.CommandText="SELECT CASE WHEN IS_SRVROLEMEMBER(N'sysadmin')=1 OR HAS_PERMS_BY_NAME(NULL,NULL,'ALTER ANY DATABASE')=1 OR HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','CREATE DATABASE')=1 THEN 1 ELSE 0 END"
+            if ([int]$query.ExecuteScalar() -ne 1) { return }
+            $query.CommandText='SELECT name FROM sys.databases'
+            $reader=$query.ExecuteReader()
+            try {
+                $names=New-Object 'System.Collections.Generic.List[string]'
+                while ($reader.Read()) { $names.Add($reader.GetString(0)) }
+            } finally { $reader.Dispose() }
+            return [pscustomobject]@{Names=$names.ToArray()}
+        } finally { $query.Dispose() }
+    } finally { $connection.Dispose() }
+}
+
+function Set-LocalSqlCatalogCoverage($Plan) {
+    $targets=@($Plan.Databases | Where-Object {$_.Engine -eq 'SQLServer' -and $_.RequiresLocalSharedMemory})
+    if (-not $targets.Count) { return }
+    # Keep normal backup/login diagnostics if master cannot be consulted. Never infer absence from an open failure.
+    try { $catalog=Get-AuthoritativeLocalSqlCatalog $targets[0] } catch { return }
+    if ($null -eq $catalog) { return }
+    $missing=@($targets | Where-Object {$_.Name -notin $catalog.Names} | Select-Object -ExpandProperty Name -Unique)
+    if (-not $missing.Count) { return }
+    if ($missing.Count -eq $targets.Count) {
+        # Full can still save website files and IIS when all discovered local SQL catalogs are absent.
+        $Plan.Databases=@($Plan.Databases | Where-Object {$_.Engine -ne 'SQLServer' -or -not $_.RequiresLocalSharedMemory})
+        $issues=@($Plan.Issues | Where-Object {$_}) + @('Not present in the local SQL Server catalog: '+($missing -join ', ')+'.')
+        $Plan | Add-Member -NotePropertyName Issues -NotePropertyValue $issues -Force
+        return
+    }
+    Set-ExplicitLocalSqlExclusions $Plan $missing -CatalogConfirmed
 }
 
 function Test-SiteSqlConnections($Plan) {
@@ -1173,7 +1243,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
             $cmsCoverage=Get-CmsFileCoverageNote $Plan.Platform
             if ($cmsCoverage) { $coverage+=' '+$cmsCoverage }
         }
-        $manifest=[ordered]@{Version='4.8';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
+        $manifest=[ordered]@{Version='4.9';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
         if ($reason) {
             $manifest['Reason']=$reason
             $manifest['Retention']='SKIPPED_PARTIAL'
@@ -1189,7 +1259,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
         if (-not $committed) {foreach ($f in $created) {Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue}}
         $failure=$_.Exception.Message
         if ($logReady) {try {Log ('BACKUP FAILED: '+$failure)} catch {}}
-        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.8';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
+        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.9';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
         throw
     } finally {if ($stageCreated -and $stage -and (Test-Path -LiteralPath $stage)) {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue};if ($locked) {$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
@@ -1228,7 +1298,7 @@ function Write-CentralReport($Summary,[int]$Failures) {
     $name='run-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.json'
     $report=Join-Path $reports $name
     $partialCount=@($Summary | Where-Object {$_.Status -eq 'PARTIAL'}).Count
-    [IO.File]::WriteAllText($report,(@{Version='4.8';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
+    [IO.File]::WriteAllText($report,(@{Version='4.9';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
     Write-Host "Central report: $report"
 }
 function Show-CentralStatus {
@@ -1278,7 +1348,7 @@ try {
     $principal=New-Object Security.Principal.WindowsPrincipal($identity)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run as Administrator or SYSTEM.'}
     if ($InteractiveRun) {
-        Write-Host "`n===== PD WEBSITE BACKUP V4.8 =====" -ForegroundColor Cyan
+        Write-Host "`n===== PD WEBSITE BACKUP V4.9 =====" -ForegroundColor Cyan
         Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
         $promptManager=New-Object Microsoft.Web.Administration.ServerManager
         try {
@@ -1324,6 +1394,13 @@ try {
     if ($LocalSqlWindowsAuth -and ($FilesOnly -or $IISOnly -or $ShowStatus)) {
         throw '-LocalSqlWindowsAuth requires a mode that uses SQL Server.'
     }
+    if ($PSBoundParameters.ContainsKey('ExcludeLocalSqlDatabase')) {
+        $explicitSites=@($Sites | ForEach-Object {$_ -split ','} | ForEach-Object {$_.Trim()} | Where-Object {$_})
+        if (-not $LocalSqlWindowsAuth -or $explicitSites.Count -ne 1 -or $explicitSites[0] -eq '*' -or $DatabaseOnly -or $Discover) {
+            throw '-ExcludeLocalSqlDatabase requires -LocalSqlWindowsAuth, one explicit site, and Full, -WhatIf, or -TestSqlConnection.'
+        }
+        if (-not @($ExcludeLocalSqlDatabase | Where-Object {$_}).Count) { throw 'At least one explicit SQL database name is required.' }
+    }
     $BackupMode=if ($FilesOnly) {'FilesOnly'} elseif ($DatabaseOnly) {'DatabaseOnly'} elseif ($IISOnly) {'IISOnly'} else {'Full'}
     if ($BackupBase -notmatch '^[A-Za-z]:\\') {throw 'BackupBase must be an absolute local path.'}
     $BackupBase=[IO.Path]::GetFullPath($BackupBase);Assert-NoReparsePath $BackupBase
@@ -1354,6 +1431,14 @@ try {
                 if ($TestSqlConnection) {
                     $plan=Get-SiteBackupPlan $r $manager 'DatabaseOnly'
                     if ($LocalSqlWindowsAuth) { Set-LocalSqlWindowsAuth $plan $env:COMPUTERNAME }
+                    if ($ExcludeLocalSqlDatabase.Count) {
+                        Set-ExplicitLocalSqlExclusions $plan $ExcludeLocalSqlDatabase
+                    }
+                    if ($LocalSqlWindowsAuth) {
+                        Set-LocalSqlCatalogCoverage $plan
+                        $coverageWarning=Get-DatabaseCoverageWarning $plan
+                        if ($coverageWarning) { Write-Warning $coverageWarning }
+                    }
                     $checks=@(Test-SiteSqlConnections $plan)
                     Write-Host "${target}: SQL connection test only; no backup was created."
                     $checks | Format-Table Database,Status,Reason -AutoSize -Wrap
@@ -1367,6 +1452,715 @@ try {
                 if ($BackupMode -ne 'IISOnly') {Assert-NoReparseTree $r.Physical}
                 $plan=Get-SiteBackupPlan $r $manager $BackupMode -DiscoveryOnly:$Discover
                 if ($LocalSqlWindowsAuth) { Set-LocalSqlWindowsAuth $plan $env:COMPUTERNAME }
+                if ($ExcludeLocalSqlDatabase.Count) { Set-ExplicitLocalSqlExclusions $plan $ExcludeLocalSqlDatabase }
+                if ($LocalSqlWindowsAuth -and $BackupMode -eq 'Full' -and -not ($Discover -or $WhatIf)) { Set-LocalSqlCatalogCoverage $plan }
+                $names=(@($plan.Databases | ForEach-Object {
+                    if ($_.Engine -eq 'MySQL') {"MySQL/MariaDB:$($_.Name)@$($_.Host):$($_.Port)"}
+                    elseif ($_.Engine -eq 'SQLServer') {"SQLServer:$($_.Name)@$($_.Server)"}
+                    else {"$($_.Engine):$($_.Name)"}
+                }) -join ', ')
+                Write-Host "`n$target | $($r.Physical) | $($plan.Platform) | $names" -ForegroundColor Cyan
+                Write-Host "IIS application pool: $($r.Pool)"
+                if ($BackupMode -in @('Full','FilesOnly')) {
+                    $cmsCoverage=Get-CmsFileCoverageNote $plan.Platform
+                    if ($cmsCoverage) { Write-Warning $cmsCoverage }
+                }
+                if ($r.PhpHandlers.Count) {Write-Host "PHP handler candidates (IIS order): $($r.PhpHandlers.Count); first: $($r.PhpHandlers[0])"}
+                $reason=Get-DatabaseCoverageWarning $plan
+                if ($reason) { Write-Warning $reason }
+                if (-not ($Discover -or $WhatIf -or $TestSqlConnection)) { Invoke-SiteBackup $r $plan $dest }
+                $resultStatus=Get-SiteResultStatus $BackupMode $plan -PlanOnly:($Discover -or $WhatIf -or $TestSqlConnection)
+                $summary+=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=$plan.Platform;Databases=$names;Status=$resultStatus;Destination=$dest;Reason=$reason}
+            } catch {$failed++;Write-Warning "$target : $($_.Exception.Message)";$summary+=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=if ($plan) {$plan.Platform} else {'Unresolved'};Databases=if ($plan) {$names} else {''};Status=if ($Discover -or $WhatIf -or $TestSqlConnection) {'UNRESOLVED'} else {'FAILED'};Destination=$dest;Reason=$_.Exception.Message}}
+        }
+    } finally {$manager.Dispose()}
+    $summary | Format-Table -AutoSize -Wrap
+    if (-not ($Discover -or $WhatIf -or $TestSqlConnection)) {try {Write-CentralReport $summary $failed} catch {Write-Warning 'Central report write failed; review ProgramData permissions.';$failed++}}
+    if ($failed) {exit 1};exit 0
+} catch {Write-Warning $_.Exception.Message;exit 1}
+}).Count)) {
+        throw 'Supply exact, nonempty database names without wildcards for -ExcludeLocalSqlDatabase.'
+    }
+    $excluded=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+    foreach ($name in $names) {
+        $matches=@($Plan.Databases | Where-Object { $_.Engine -eq 'SQLServer' -and $_.RequiresLocalSharedMemory -and $_.Name -ceq $name })
+        if (($matches.Count -eq 0 -or (-not $CatalogConfirmed -and $matches.Count -ne 1)) -or -not $excluded.Add($name)) {
+            throw 'Each excluded name must uniquely match one discovered local SQL Server database.'
+        }
+    }
+    $remaining=@($Plan.Databases | Where-Object {
+        $_.Engine -ne 'SQLServer' -or -not $_.RequiresLocalSharedMemory -or -not $excluded.Contains($_.Name)
+    })
+    if (-not @($remaining | Where-Object {$_.Engine -eq 'SQLServer' -and $_.RequiresLocalSharedMemory}).Count) {
+        throw 'At least one discovered local SQL Server database must remain.'
+    }
+    $Plan.Databases=$remaining
+    $prefix=if ($CatalogConfirmed) {'Not present in the local SQL Server catalog: '} else {'Explicitly excluded SQL Server databases for this run: '}
+    $warning=$prefix+($names -join ', ')+'.'
+    $issues=@($Plan.Issues | Where-Object {$_}) + @($warning)
+    $Plan | Add-Member -NotePropertyName Issues -NotePropertyValue $issues -Force
+}
+
+function Get-DatabaseCoverageWarning($Plan) {
+    if (-not $Plan.Issues) { return }
+    $coverage=if (@($Plan.Databases).Count) {'Only the resolved databases are included.'}
+        else {'No database was resolved; only website files and IIS configuration are included.'}
+    return ($coverage+' '+($Plan.Issues -join ' | '))
+}
+
+function Get-SiteResultStatus([string]$Mode,$Plan,[switch]$PlanOnly) {
+    $partial=$Mode -eq 'Full' -and [bool]$Plan.Issues
+    if ($PlanOnly) {
+        if ($partial) { return 'PLAN_WITH_WARNINGS' }
+        return 'PLAN'
+    }
+    if ($partial) { return 'PARTIAL' }
+    return Get-ModeStatus $Mode
+}
+
+function Invoke-Checked([string]$Exe,[string[]]$Arguments) {
+    $old=$ErrorActionPreference
+    try {$ErrorActionPreference='Continue'; $output=@(& $Exe @Arguments 2>&1); $rc=$LASTEXITCODE} finally {$ErrorActionPreference=$old}
+    if ($rc -ne 0) {
+        $safeCode=[regex]::Match(($output -join "`n"),'(?i)(?:Got error:|ERROR)\s+(\d{3,5})')
+        $detail=if ($safeCode.Success) {'; database error '+$safeCode.Groups[1].Value} else {''}
+        throw "Native command failed: $([IO.Path]::GetFileName($Exe)) (exit $rc)$detail; output suppressed to protect credentials."
+    }
+    return ,$output
+}
+function New-MySqlDump($Db,[string]$Stage,[string]$File) {
+    $opt=Join-Path $Stage ([guid]::NewGuid().ToString('N')+'.cnf')
+    $text="[client]`nprotocol=tcp`n"+'host='+(Quote-MySqlOption $Db.Host)+"`nport=$($Db.Port)`n"+'user='+(Quote-MySqlOption $Db.User)+"`n"+'password='+(Quote-MySqlOption $Db.Password)+"`n"
+    [IO.File]::WriteAllText($opt,$text,$Utf8);$text=$null
+    try {
+        $client=Find-MySqlClient $opt $Db.Name $Db.Host $Db.Port
+        $args=@("--defaults-file=$opt",'--protocol=TCP','--default-character-set=utf8mb4','--lock-tables','--quick','--hex-blob','--triggers','--routines','--events','--comments','--dump-date')
+        if ($client.Series -ne 'MariaDB') {$args+=@('--no-tablespaces','--set-gtid-purged=OFF');if ($client.Series -eq '8.0') {$args+='--column-statistics=0'}}
+        $size=Invoke-Checked $client.Mysql @("--defaults-file=$opt",'--protocol=TCP',"--database=$($Db.Name)",'--batch','--skip-column-names','--raw','--execute=SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()')
+        $estimate=@($size | ForEach-Object {[string]$_} | Where-Object {$_ -match '^\d+$'}) | Select-Object -First 1
+        if (-not $estimate) {throw 'Database size probe failed.'}
+        Assert-FreeBytes $Stage (($MinFreeSpaceGB * 1GB)+5*[long]$estimate)
+        Write-Host "Database server: $($client.Version) | dump: $($client.Dump)"
+
+        $args+=@('--databases',$Db.Name,"--result-file=$File")
+        $null=Invoke-Checked $client.Dump $args
+        if (-not ((Get-Content -LiteralPath $File -Tail 10) -match 'Dump completed on')) {throw 'Database dump completion marker missing.'}
+        $engine=if ($client.Series -eq 'MariaDB') {'MariaDB'} else {'MySQL'}
+        return [pscustomobject]@{Engine=$engine;Version=$client.Version}
+    } finally {Remove-Item -LiteralPath $opt -Force -ErrorAction SilentlyContinue}
+}
+function Set-LocalSqlWindowsAuth($Plan,[string]$ComputerName) {
+    if ($ComputerName -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$') { throw 'Local computer name is invalid.' }
+    $targets=@($Plan.Databases | Where-Object {$_.Engine -eq 'SQLServer'})
+    if (-not $targets.Count) { throw 'No SQL Server database was discovered for -LocalSqlWindowsAuth.' }
+
+    # Validate every target before changing any connection. The explicit local mode never redirects a remote or named instance.
+    foreach ($db in $targets) {
+        if ($db.Server -notin @('.','(local)','localhost',$ComputerName)) {
+            throw "Database [$($db.Name)]: -LocalSqlWindowsAuth supports only discovered local default-instance aliases."
+        }
+        $original=New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        [System.Data.SqlClient.SqlConnectionStringBuilder].GetProperty('ConnectionString').SetValue($original,$db.Connection,$null)
+        if ($original.psbase.FailoverPartner) {
+            throw "Database [$($db.Name)]: -LocalSqlWindowsAuth does not support a configured SQL failover partner."
+        }
+    }
+
+    foreach ($db in $targets) {
+        # Construct a new connection without copying the site's SQL login, password, failover or client protocol options.
+        $builder=New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+        $builder['Data Source']='lpc:'+$ComputerName
+        $builder['Initial Catalog']=$db.Name
+        $builder['Integrated Security']=$true
+        $builder['Encrypt']=$false # This connection is forced to local IPC; no TCP fallback.
+        $builder['TrustServerCertificate']=$false
+        $builder['Persist Security Info']=$false
+        $builder['Connect Timeout']=15
+        $db.Server=$builder.psbase.DataSource
+        $db.Connection=$builder.psbase.ConnectionString
+        $db.IntegratedSecurity=$true
+        $db.Key='sqlserver-local-windows|'+$ComputerName.ToLowerInvariant()+'|'+$db.Name
+        $db.RequiresLocalSharedMemory=$true
+    }
+}
+
+function Get-SqlConnectionFailure([Exception]$Exception) {
+    # Never emit the provider message, login name, or connection string.
+    $codes = New-Object 'System.Collections.Generic.List[int]'
+    for ($cause=$Exception; $null -ne $cause; $cause=$cause.InnerException) {
+        if ($cause -is [System.Data.SqlClient.SqlException]) {
+            foreach ($errorItem in $cause.Errors) { $codes.Add($errorItem.Number) }
+        } elseif ($cause -is [System.ComponentModel.Win32Exception]) {
+            $codes.Add($cause.NativeErrorCode)
+        }
+    }
+    $numbers = @($codes | Select-Object -Unique)
+    $knownTls = @(-2146893019,-2146893022,-2146762487,-2146762481,-2146762495)
+    $hint = if (@($numbers | Where-Object {$_ -in $knownTls}).Count) {
+        'TLS certificate validation failed; check the SQL certificate trust chain and the server name in the connection settings.'
+    } elseif (4060 -in $numbers -or 4064 -in $numbers -or 916 -in $numbers) {
+        'Database unavailable or inaccessible to this login; check database state and user mapping.'
+    } elseif (18456 -in $numbers -or 18452 -in $numbers -or 18470 -in $numbers) {
+        'Login rejected; check the configured SQL login or the Windows account running the script.'
+    } elseif (-2 -in $numbers) {
+        'Connection timed out; check the configured SQL instance and service.'
+    } elseif (@($numbers | Where-Object {$_ -in @(2,26,40,53,67,10060,10061,11001)}).Count) {
+        'SQL instance could not be reached; check the instance name and SQL Server service.'
+    } else {
+        'Check the SQL Server error log for this connection attempt.'
+    }
+    $detail = if ($numbers.Count) { ' [code(s): ' + ($numbers -join ', ') + ']' } else { '' }
+    return "SQL Server connection failed$detail. $hint"
+}
+
+function Open-SqlBackupConnection($Db) {
+    $cn=New-Object System.Data.SqlClient.SqlConnection
+    try {
+        $cn.ConnectionString=$Db.Connection
+        try { $cn.Open() } catch {
+            $mode = if ($Db.IntegratedSecurity) {'Windows authentication'} else {'SQL authentication'}
+            $problem = Get-SqlConnectionFailure $_.Exception
+            throw "Database [$($Db.Name)] ($mode): $problem"
+        }
+        return $cn
+    } catch { $cn.Dispose(); throw }
+}
+
+function Get-SqlBackupConnectionIdentity($Connection,$Db) {
+    $query=$Connection.CreateCommand()
+    try {
+        $query.CommandTimeout=30
+        $query.CommandText="SELECT CAST(SERVERPROPERTY('MachineName') AS nvarchar(128)), DB_NAME(), COALESCE(CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)), ''), CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), COALESCE(CAST(CONNECTIONPROPERTY('net_transport') AS nvarchar(40)), '')"
+        $reader=$query.ExecuteReader()
+        try {
+            if (-not $reader.Read()) {throw 'SQL Server identity unavailable.'}
+            $machine=$reader.GetString(0);$actual=$reader.GetString(1);$instance=$reader.GetString(2);$version=$reader.GetString(3);$transport=$reader.GetString(4)
+        } finally {$reader.Dispose()}
+    } catch {throw "Database [$($Db.Name)]: SQL Server identity query failed (redacted)."}
+    finally {$query.Dispose()}
+    if ($machine -ine $env:COMPUTERNAME -or $actual -ne $Db.Name) {throw 'Only local SQL Server instances with matching database are supported; remote SQL backup needs a server-side destination.'}
+    if ($Db.RequiresLocalSharedMemory -and ($transport -ne 'Shared memory' -or $instance)) {
+        throw 'Local mode requires Shared Memory on the default instance; backup refused.'
+    }
+    return [pscustomobject]@{Instance=$instance;Version=$version}
+}
+
+function Get-AuthoritativeLocalSqlCatalog($Target) {
+    $b=New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+    [System.Data.SqlClient.SqlConnectionStringBuilder].GetProperty('ConnectionString').SetValue($b,$Target.Connection,$null)
+    $b['Initial Catalog']='master'
+    $db=[pscustomobject]@{Name='master';Connection=$b.psbase.ConnectionString;IntegratedSecurity=$true;RequiresLocalSharedMemory=$true}
+    $connection=Open-SqlBackupConnection $db
+    try {
+        $null=Get-SqlBackupConnectionIdentity $connection $db
+        $query=$connection.CreateCommand()
+        try {
+            # Offline catalogs can be invisible without a permission that guarantees visibility.
+            $query.CommandText="SELECT CASE WHEN IS_SRVROLEMEMBER(N'sysadmin')=1 OR HAS_PERMS_BY_NAME(NULL,NULL,'ALTER ANY DATABASE')=1 OR HAS_PERMS_BY_NAME(DB_NAME(),'DATABASE','CREATE DATABASE')=1 THEN 1 ELSE 0 END"
+            if ([int]$query.ExecuteScalar() -ne 1) { return }
+            $query.CommandText='SELECT name FROM sys.databases'
+            $reader=$query.ExecuteReader()
+            try {
+                $names=New-Object 'System.Collections.Generic.List[string]'
+                while ($reader.Read()) { $names.Add($reader.GetString(0)) }
+            } finally { $reader.Dispose() }
+            return [pscustomobject]@{Names=$names.ToArray()}
+        } finally { $query.Dispose() }
+    } finally { $connection.Dispose() }
+}
+
+function Set-LocalSqlCatalogCoverage($Plan) {
+    $targets=@($Plan.Databases | Where-Object {$_.Engine -eq 'SQLServer' -and $_.RequiresLocalSharedMemory})
+    if (-not $targets.Count) { return }
+    # Keep normal backup/login diagnostics if master cannot be consulted. Never infer absence from an open failure.
+    try { $catalog=Get-AuthoritativeLocalSqlCatalog $targets[0] } catch { return }
+    if ($null -eq $catalog) { return }
+    $missing=@($targets | Where-Object {$_.Name -notin $catalog.Names} | Select-Object -ExpandProperty Name -Unique)
+    if (-not $missing.Count) { return }
+    if ($missing.Count -eq $targets.Count) {
+        # Full can still save website files and IIS when all discovered local SQL catalogs are absent.
+        $Plan.Databases=@($Plan.Databases | Where-Object {$_.Engine -ne 'SQLServer' -or -not $_.RequiresLocalSharedMemory})
+        $issues=@($Plan.Issues | Where-Object {$_}) + @('Not present in the local SQL Server catalog: '+($missing -join ', ')+'.')
+        $Plan | Add-Member -NotePropertyName Issues -NotePropertyValue $issues -Force
+        return
+    }
+    Set-ExplicitLocalSqlExclusions $Plan $missing -CatalogConfirmed
+}
+
+function Test-SiteSqlConnections($Plan) {
+    $targets=@($Plan.Databases | Where-Object {$_.Engine -eq 'SQLServer'})
+    if (-not $targets.Count) {throw 'No SQL Server database was discovered for this target.'}
+    foreach ($db in $targets) {
+        try {
+            $connection=Open-SqlBackupConnection $db
+            try { $null=Get-SqlBackupConnectionIdentity $connection $db }
+            finally {$connection.Dispose()}
+            [pscustomobject]@{Database=$db.Name;Status='CONNECTED';Reason=''}
+        } catch {
+            [pscustomobject]@{Database=$db.Name;Status='FAILED';Reason=$_.Exception.Message}
+        }
+    }
+}
+
+function New-SqlServerBackup($Db,[string]$File) {
+    $cn=Open-SqlBackupConnection $Db
+    try {
+        $identity=Get-SqlBackupConnectionIdentity $cn $Db
+        $instance=$identity.Instance; $version=$identity.Version
+        $cmd=$cn.CreateCommand()
+        $serviceName=if ($instance) {'MSSQL$'+$instance} else {'MSSQLSERVER'}
+        $service=Get-Service -Name $serviceName -ErrorAction Stop
+        if ($service.Status -ne 'Running') {throw 'Local SQL Server service is not running.'}
+        # Grant only the SQL service SID on the private, new, per-database directory.
+        $sqlDir=Split-Path $File -Parent
+        $sid=(New-Object Security.Principal.NTAccount('NT SERVICE',$serviceName)).Translate([Security.Principal.SecurityIdentifier])
+        $acl=Get-Acl -LiteralPath $sqlDir
+        $rule=New-Object Security.AccessControl.FileSystemAccessRule($sid,'Modify','ContainerInherit,ObjectInherit','None','Allow')
+        $acl.AddAccessRule($rule);Set-Acl -LiteralPath $sqlDir -AclObject $acl
+        $cmd.CommandText='SELECT CAST(SUM(CAST(size AS bigint)) AS bigint)*8192 FROM sys.database_files'
+        $allocated=[long]$cmd.ExecuteScalar();Assert-FreeBytes $sqlDir (($MinFreeSpaceGB * 1GB)+3*$allocated)
+        if (Test-Path -LiteralPath $File) {throw 'SQL backup target already exists.'}
+        $quoted='['+$Db.Name.Replace(']',']]')+']'
+        $cmd.CommandTimeout=7200
+        $cmd.CommandText="BACKUP DATABASE $quoted TO DISK = @path WITH COPY_ONLY, CHECKSUM"
+        $null=$cmd.Parameters.Add('@path',[Data.SqlDbType]::NVarChar,4000);$cmd.Parameters['@path'].Value=$File
+        try {$null=$cmd.ExecuteNonQuery()} catch {throw "Database [$($Db.Name)]: SQL BACKUP failed (redacted). SQL Server login or service SID permissions may be insufficient."}
+        $cmd.CommandText='RESTORE VERIFYONLY FROM DISK = @path WITH CHECKSUM'
+        try {$null=$cmd.ExecuteNonQuery()} catch {throw "Database [$($Db.Name)]: SQL RESTORE VERIFYONLY failed (redacted); review SQL permissions and backup integrity."}
+        return [pscustomobject]@{Engine='SQLServer';Version=$version}
+    } finally {$cn.Dispose()}
+}
+function New-SqliteBackup($Db,[string]$File) {
+    $sqlite=@(foreach ($folder in $ProgramFolders) {foreach ($sub in @('SQLite','sqlite-tools','SQLite3')) {$candidate=Join-Path $folder ($sub+'\sqlite3.exe');if (Test-Path -LiteralPath $candidate -PathType Leaf) {$candidate}}}) | Select-Object -First 1
+    if (-not $sqlite) {throw 'sqlite3.exe not found in standard Program Files SQLite folders.'}
+    Assert-FreeBytes $File (($MinFreeSpaceGB * 1GB)+3*(Get-Item -LiteralPath $Db.File).Length)
+    $path=$File.Replace('\','/')
+    if ($path.Contains("'") -or $path.Contains('"')) {throw 'Invalid SQLite destination.'}
+    $null=Invoke-Checked $sqlite @('-batch','-readonly','-cmd','.timeout 10000',$Db.File,(".backup '"+$path+"'"))
+    $out=Invoke-Checked $sqlite @('-batch','-readonly',$File,'PRAGMA integrity_check;')
+    if (($out -join "`n").Trim() -ne 'ok') {throw 'SQLite integrity check failed.'}
+    return [pscustomobject]@{Engine='SQLite';Version=''}
+}
+function Assert-FreeBytes([string]$Path,[long]$Minimum) {
+    $device=[IO.Path]::GetPathRoot($Path).Substring(0,2)
+    $drive=Get-CimInstance Win32_LogicalDisk -Filter ("DeviceID='"+$device+"'")
+    if (-not $drive -or $drive.FreeSpace -lt $Minimum) {throw 'Insufficient free space on backup drive.'}
+}
+function Get-CmsFileCoverageNote([string]$Platform) {
+    switch ($Platform) {
+        'Drupal' { 'Drupal: files are limited to the resolved IIS physical root. Back up any external Composer vendor files, private uploads, and config-sync directory separately.' }
+        'OpenCart' { 'OpenCart: files are limited to the resolved IIS physical root. Back up any external storage or separately mapped admin files separately.' }
+    }
+}
+function Test-WebsiteArchive([string]$Archive,$Resolved,$Plan,[string]$Stage) {
+    $required=@(switch ($Plan.Platform) {'WordPress' {'wp-config.php';'wp-includes\version.php'} 'Joomla' {'configuration.php';'administrator\index.php'} 'Drupal' {'sites\default\settings.php'} 'OpenCart' {
+        'config.php'; if (Test-Path -LiteralPath (Join-Path $Resolved.Physical 'admin/config.php') -PathType Leaf) {'admin\config.php'}
+    } 'Magento 2' {'app\etc\env.php'}})
+    foreach ($name in @('web.config','.htaccess','.user.ini','appsettings.json','appsettings.Production.json')) {if (Test-Path -LiteralPath (Join-Path $Resolved.Physical $name) -PathType Leaf) {$required+=$name}}
+    if ($required.Count) {
+        $folder=Join-Path $Stage 'website-verify';New-Item -ItemType Directory -Path $folder | Out-Null
+        foreach ($name in ($required | Select-Object -Unique)) {
+            Push-Location -LiteralPath $folder
+            try {$null=Invoke-Checked $rar @('x','-cfg-','-p-','-y','-idq',$Archive,$name)} finally {Pop-Location}
+            $extracted=Join-Path $folder $name;$source=Join-Path $Resolved.Physical $name
+            if (-not (Test-Path -LiteralPath $extracted -PathType Leaf)) {throw "Required archive file missing: $name"}
+            if ((Get-FileHash -LiteralPath $extracted).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {throw "Required file changed during backup: $name"}
+        }
+        Remove-Item -LiteralPath $folder -Recurse -Force
+    }
+}
+function New-Rar([string]$Archive,[string]$Source,[string]$Mask,[switch]$Recurse) {
+    $args=@('a','-cfg-','-ma5',"-m$CompressionLevel","-rr${RecoveryPercent}p",'-ep1','-p-','-y','-idq')
+    if ($Recurse) {$args+='-r'}
+    Push-Location -LiteralPath $Source
+    try {$null=Invoke-Checked $rar ($args+@($Archive,$Mask))} finally {Pop-Location}
+    $null=Invoke-Checked $rar @('t','-cfg-','-p-','-y','-idq',$Archive)
+}
+function Export-IISMetadata($Resolved,[string]$Stage) {
+    $appcmd=Join-Path $env:windir 'System32\inetsrv\appcmd.exe'
+    $dir=Join-Path $Stage 'IIS';New-Item -ItemType Directory -Path $dir | Out-Null
+    $siteXml=Invoke-Checked $appcmd @('list','site',$Resolved.Site,'/config','/xml')
+    [IO.File]::WriteAllLines((Join-Path $dir 'site.xml'),[string[]]$siteXml,$Utf8)
+    $poolXml=Invoke-Checked $appcmd @('list','apppool',$Resolved.Pool,'/config','/xml')
+    [IO.File]::WriteAllLines((Join-Path $dir 'apppool.xml'),[string[]]$poolXml,$Utf8)
+    # Effective rewrite rules can contain secrets; archive remains private.
+    $path=$Resolved.Site+'/'+$Resolved.SubPath
+    $unavailable=New-Object 'System.Collections.Generic.List[string]'
+    foreach ($section in @('system.webServer/rewrite/rules','system.webServer/handlers','system.webServer/security/ipSecurity','system.webServer/security/requestFiltering','system.webServer/security/access','system.webServer/security/authentication/anonymousAuthentication','system.webServer/security/authentication/windowsAuthentication','system.webServer/httpErrors','system.webServer/httpProtocol','system.webServer/defaultDocument')) {
+        try {$out=Invoke-Checked $appcmd @('list','config',$path,"/section:$section",'/xml');[IO.File]::WriteAllLines((Join-Path $dir (($section -replace '/','-')+'.xml')),[string[]]$out,$Utf8)} catch {$unavailable.Add($section);Write-Warning "Optional IIS section unavailable: $section"}
+    }
+    $iisSite=$manager.Sites[$Resolved.Site]
+    $bindings=@(foreach ($b in $iisSite.Bindings) {
+        $thumb=$null;$store=$null;$flags=$null
+        if ($b.Protocol -eq 'https') {try {if ($b.CertificateHash) {$thumb=[BitConverter]::ToString($b.CertificateHash).Replace('-','')};$store=$b.CertificateStoreName;$flags=[string]$b.SslFlags} catch {}}
+        [pscustomobject]@{Protocol=$b.Protocol;BindingInformation=$b.BindingInformation;CertificateHash=$thumb;CertificateStore=$store;SslFlags=$flags}
+    })
+    $meta=@{Site=$Resolved.Site;SubPath=$Resolved.SubPath;PhysicalPath=$Resolved.Physical;ApplicationPool=$Resolved.Pool;Bindings=$bindings;UnavailableOptionalSections=@($unavailable.ToArray());RootSDDL=(Get-Acl -LiteralPath $Resolved.Physical).Sddl}
+    [IO.File]::WriteAllText((Join-Path $dir 'metadata.json'),($meta | ConvertTo-Json -Depth 6),$Utf8)
+    return $dir
+}
+function Invoke-Retention([string]$Dest,[string]$Mode) {
+    # V4 manages only its own validated manifests. V2/V3 are never removed.
+    $items=@(foreach ($mf in (Get-ChildItem -LiteralPath (Join-Path $Dest 'Manifests') -Filter 'v4-*.json' -File | Sort-Object Name -Descending)) {
+        if ($mf.Name -notmatch '^v4-(\d{8}-\d{6}-\d{3})\.json$') {continue}
+        $stamp=$Matches[1];Assert-NoReparsePath $mf.FullName
+        $m=Get-Content -LiteralPath $mf.FullName -Raw | ConvertFrom-Json
+        if ($m.Status -ne $Mode -or $m.Timestamp -ne $stamp) {continue}
+        # Legacy V4 Full and FilesOnly statuses remain compatible. New modes have separate statuses.
+        if ($m.Mode -and (Get-ModeStatus ([string]$m.Mode)) -ne $Mode) {throw 'Backup mode/status mismatch; retention suspended.'}
+        $date=[datetime]::ParseExact($stamp,'yyyyMMdd-HHmmss-fff',[Globalization.CultureInfo]::InvariantCulture)
+        $paths=@(foreach ($a in $m.Archives) {
+            if ($a.Folder -notin @('Database','Website','IIS') -or $a.Name -notmatch ('^[A-Za-z0-9._-]+-'+[regex]::Escape($stamp)+'\.rar$')) {throw 'Unexpected retention archive name.'}
+            if (($Mode -eq 'DATABASE_ONLY' -and $a.Folder -ne 'Database') -or ($Mode -eq 'IIS_ONLY' -and $a.Folder -ne 'IIS') -or ($Mode -eq 'FILES_ONLY' -and $a.Folder -eq 'Database')) {throw 'Unexpected archive category; retention suspended.'}
+            $path=Join-Path (Join-Path $Dest $a.Folder) $a.Name
+            Assert-NoReparsePath $path;Assert-NoReparsePath "$path.sha256"
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or -not (Test-Path -LiteralPath "$path.sha256" -PathType Leaf)) {throw 'Incomplete older backup; retention suspended.'}
+            $path
+        })
+        if ($paths.Count -eq 0) {continue}
+        [pscustomobject]@{Manifest=$mf.FullName;Paths=$paths;Day=$date.ToString('yyyyMMdd');Week=$date.Date.AddDays(-(([int]$date.DayOfWeek+6)%7)).ToString('yyyyMMdd');Month=$date.ToString('yyyyMM')}
+    })
+    $keep=@{}
+    foreach ($policy in @(@{K='Day';N=$DailyRetention},@{K='Week';N=$WeeklyRetention},@{K='Month';N=$MonthlyRetention})) {
+        foreach ($g in ($items | Group-Object -Property $policy.K | Sort-Object Name -Descending | Select-Object -First $policy.N)) {
+            # Keep all intraday database-only runs during the daily retention window.
+            if ($Mode -eq 'DATABASE_ONLY' -and $policy.K -eq 'Day') {foreach ($entry in $g.Group) {$keep[$entry.Manifest]=$true}}
+            else {$keep[$g.Group[0].Manifest]=$true}
+        }
+    }
+    foreach ($item in $items) {
+        if (-not $keep.ContainsKey($item.Manifest)) {
+            foreach ($f in $item.Paths) {Remove-Item -LiteralPath $f,"$f.sha256" -Force}
+            Remove-Item -LiteralPath $item.Manifest -Force
+        }
+    }
+}
+function Write-StatusFile([string]$Path,[string]$Json) {
+    Assert-NoReparsePath $Path
+    $temp=Join-Path (Split-Path $Path -Parent) ('status-'+[guid]::NewGuid().ToString('N')+'.tmp')
+    try {
+        [IO.File]::WriteAllText($temp,$Json,$Utf8)
+        if (Test-Path -LiteralPath $Path -PathType Leaf) {
+            $old=$temp+'.old';[IO.File]::Replace($temp,$Path,$old);Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+        }
+        elseif (Test-Path -LiteralPath $Path) {throw 'Status destination is not a file.'}
+        else {[IO.File]::Move($temp,$Path)}
+    } finally {if (Test-Path -LiteralPath $temp) {Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue}}
+}
+function Get-ModeStatus([string]$Mode) {
+    switch ($Mode) {
+        'Full' {'SUCCESS'}
+        'FilesOnly' {'FILES_ONLY'}
+        'DatabaseOnly' {'DATABASE_ONLY'}
+        'IISOnly' {'IIS_ONLY'}
+        default {throw 'Invalid backup mode.'}
+    }
+}
+function Get-ModeStatusName([string]$Mode) {
+    switch ($Mode) {
+        'Full' {'last-status.json'}
+        'FilesOnly' {'last-files-only-status.json'}
+        'DatabaseOnly' {'last-database-only-status.json'}
+        'IISOnly' {'last-iis-only-status.json'}
+        default {throw 'Invalid backup mode.'}
+    }
+}
+function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
+    $taskName='PD-Backup-'+$Resolved.Site;if ($Resolved.SubPath) {$taskName+='-'+$Resolved.SubPath.Replace('/','-')}
+    $mutex=New-Object Threading.Mutex($false,('Global\PDWebsiteBackup-'+($taskName.ToLowerInvariant() -replace '[^a-zA-Z0-9_-]','_')))
+    $locked=$false;$stage=$null;$stageCreated=$false;$committed=$false;$created=New-Object 'System.Collections.Generic.List[string]';$stamp=Get-Date -Format 'yyyyMMdd-HHmmss-fff';$log=$null;$statusFile=$null;$logReady=$false;$statusSafe=$false
+    function Log([string]$Message) { $line="$(Get-Date -Format o) $Message";Add-Content -LiteralPath $log -Value $line -Encoding UTF8;Write-Host $line }
+    try {
+        try {$locked=$mutex.WaitOne(0)} catch [Threading.AbandonedMutexException] {$locked=$true}
+        if (-not $locked) {throw 'Backup already running.'}
+        Initialize-PrivateDirectory $Dest
+        foreach ($f in @('Database','Website','IIS','Logs','Work','Manifests')) {Initialize-PrivateDirectory (Join-Path $Dest $f)}
+        $log=Join-Path $Dest "Logs\v4-$stamp.log"
+        $statusName=Get-ModeStatusName $BackupMode
+        $statusFile=Join-Path $Dest $statusName;Assert-NoReparsePath $statusFile;$statusSafe=$true
+        if (Test-Path -LiteralPath $log) {throw 'Log path collision.'}
+        $logReady=$true
+        Log "BACKUP STARTED ($BackupMode)"
+        $stage=Join-Path (Join-Path $Dest 'Work') $stamp;Assert-NoReparsePath $stage;New-Item -ItemType Directory -Path $stage | Out-Null;$stageCreated=$true
+        Assert-FreeBytes $Dest ($MinFreeSpaceGB * 1GB)
+        if ($BackupMode -in @('Full','FilesOnly')) {
+            $bytes=(Get-ChildItem -LiteralPath $Resolved.Physical -Recurse -File -Force | Measure-Object Length -Sum).Sum
+            Assert-FreeBytes $Dest (($MinFreeSpaceGB * 1GB)+2*$bytes)
+        }
+        $archives=New-Object 'System.Collections.Generic.List[object]'
+        $cachePending=New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+        $idx=0
+        foreach ($db in $Plan.Databases) {
+            $idx++;$safe=($db.Name -replace '[^A-Za-z0-9._-]','_');if (-not $safe) {$safe='database'}
+            $safe=$safe.Substring(0,[Math]::Min(70,$safe.Length))
+            $name="db-$idx-$safe-$stamp.rar";$arc=Join-Path $stage $name
+            $reuse=$null;$dbInfo=$null
+            if ($script:DatabaseCache.ContainsKey($db.Key)) {
+                $old=$script:DatabaseCache[$db.Key]
+                if ((Test-Path -LiteralPath $old.Path -PathType Leaf) -and (Get-FileHash -LiteralPath $old.Path).Hash -eq $old.Hash) {
+                    Copy-Item -LiteralPath $old.Path -Destination $arc
+                    $null=Invoke-Checked $rar @('t','-cfg-','-p-','-y','-idq',$arc)
+                    $reuse=$old.Site;$dbInfo=$old.Info;Log "Reused verified shared database archive: $($db.Name)"
+                }
+            }
+            if (-not $reuse) {
+                $ext=switch ($db.Engine) {'SQLServer' {'bak'} 'SQLite' {'sqlite'} default {'sql'}}
+                $dbStage=Join-Path $stage "db-$idx";New-Item -ItemType Directory -Path $dbStage | Out-Null
+                $raw=Join-Path $dbStage ("database.$ext")
+                Assert-FreeBytes $Dest ($MinFreeSpaceGB * 1GB)
+                Log "Starting $($db.Engine) database $($db.Name)"
+                $dbInfo=switch ($db.Engine) {'MySQL' {New-MySqlDump $db $dbStage $raw} 'SQLServer' {New-SqlServerBackup $db $raw} 'SQLite' {New-SqliteBackup $db $raw} default {throw 'Unsupported engine.'}}
+                if (-not $dbInfo) {throw 'Database backup result unavailable.'}
+                if (-not (Test-Path -LiteralPath $raw -PathType Leaf) -or (Get-Item -LiteralPath $raw).Length -eq 0) {throw 'Database backup missing or empty.'}
+                Assert-FreeBytes $Dest (($MinFreeSpaceGB * 1GB)+2*(Get-Item -LiteralPath $raw).Length)
+                New-Rar $arc $dbStage ([IO.Path]::GetFileName($raw))
+                $verify=Join-Path $stage "verify-$idx";New-Item -ItemType Directory -Path $verify | Out-Null
+                Push-Location -LiteralPath $verify
+                try {$null=Invoke-Checked $rar @('e','-cfg-','-p-','-y','-idq',$arc)} finally {Pop-Location}
+                if ((Get-FileHash -LiteralPath $raw).Hash -ne (Get-FileHash -LiteralPath (Join-Path $verify ([IO.Path]::GetFileName($raw)))).Hash) {throw 'Database extraction checksum mismatch.'}
+                Remove-Item -LiteralPath $dbStage -Recurse -Force;Remove-Item -LiteralPath $verify -Recurse -Force
+            }
+            $hash=(Get-FileHash -LiteralPath $arc).Hash
+            $archives.Add([pscustomobject]@{Folder='Database';Name=$name;Database=$db.Name;Engine=$dbInfo.Engine;ServerVersion=$dbInfo.Version;Bytes=(Get-Item -LiteralPath $arc).Length;SHA256=$hash;ReusedFrom=$reuse})
+            $cachePending[$db.Key]=@{Path=(Join-Path (Join-Path $Dest 'Database') $name);Hash=$hash;Site=($Resolved.Site+'/'+$Resolved.SubPath);Info=$dbInfo}
+        }
+        if ($BackupMode -in @('Full','FilesOnly')) {
+            $name="website-files-$stamp.rar";$arc=Join-Path $stage $name
+            Log 'Creating website archive';New-Rar $arc $Resolved.Physical '*' -Recurse
+            Test-WebsiteArchive $arc $Resolved $Plan $stage
+            $archives.Add([pscustomobject]@{Folder='Website';Name=$name;Bytes=(Get-Item -LiteralPath $arc).Length;SHA256=(Get-FileHash -LiteralPath $arc).Hash})
+        }
+        if ($BackupMode -ne 'DatabaseOnly') {
+            $iis=Export-IISMetadata $Resolved $stage;$name="iis-config-$stamp.rar";$arc=Join-Path $stage $name
+            New-Rar $arc $iis '*' -Recurse
+            $archives.Add([pscustomobject]@{Folder='IIS';Name=$name;Bytes=(Get-Item -LiteralPath $arc).Length;SHA256=(Get-FileHash -LiteralPath $arc).Hash})
+        }
+        if ($archives.Count -eq 0) {throw 'No archives produced for the requested mode.'}
+        foreach ($a in $archives) {
+            $file=Join-Path (Join-Path $Dest $a.Folder) $a.Name
+            if ((Test-Path -LiteralPath $file) -or (Test-Path -LiteralPath "$file.sha256")) {throw 'Archive collision.'}
+            Move-Item -LiteralPath (Join-Path $stage $a.Name) -Destination $file;$created.Add($file)
+            $created.Add("$file.sha256");Set-Content -LiteralPath "$file.sha256" -Value ($a.SHA256+'  '+$a.Name) -Encoding ASCII
+        }
+        $resultStatus=Get-SiteResultStatus $BackupMode $Plan
+        $reason=Get-DatabaseCoverageWarning $Plan
+        $coverage=if ($DatabaseOnly) {'Discovered databases only; no website files or IIS export.'} elseif ($IISOnly) {'IIS configuration only; no website archive or database backups.'} elseif ($FilesOnly) {'Explicit local files and IIS only; databases not requested.'} elseif ($Plan.Platform -eq 'ReverseProxy') {'Local files and IIS only; upstream application excluded.'} elseif ($Plan.Platform -eq 'Static') {'Local static files and IIS only.'} else {'Local files, IIS and discovered databases; no cross-system snapshot.'}
+        if ($reason) { $coverage='Website files and IIS configuration; database coverage is incomplete. '+$reason }
+        if ($BackupMode -in @('Full','FilesOnly')) {
+            $cmsCoverage=Get-CmsFileCoverageNote $Plan.Platform
+            if ($cmsCoverage) { $coverage+=' '+$cmsCoverage }
+        }
+        $manifest=[ordered]@{Version='4.9';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
+        if ($reason) {
+            $manifest['Reason']=$reason
+            $manifest['Retention']='SKIPPED_PARTIAL'
+        }
+        $mf=Join-Path (Join-Path $Dest 'Manifests') "v4-$stamp.json";if (Test-Path -LiteralPath $mf) {throw 'Manifest collision.'};$created.Add($mf)
+        [IO.File]::WriteAllText($mf,($manifest | ConvertTo-Json -Depth 8),$Utf8);$committed=$true
+        foreach ($key in $cachePending.Keys) {$script:DatabaseCache[$key]=$cachePending[$key]}
+        if ($resultStatus -eq 'PARTIAL') { Log $reason }
+        else { try {Invoke-Retention $Dest $resultStatus;$manifest['Retention']='PASS'} catch {$manifest['Retention']='WARNING';Log 'Retention suspended or failed; backup preserved.'} }
+        Write-StatusFile $statusFile ($manifest | ConvertTo-Json -Depth 8)
+        Log "BACKUP $resultStatus"
+    } catch {
+        if (-not $committed) {foreach ($f in $created) {Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue}}
+        $failure=$_.Exception.Message
+        if ($logReady) {try {Log ('BACKUP FAILED: '+$failure)} catch {}}
+        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.9';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
+        throw
+    } finally {if ($stageCreated -and $stage -and (Test-Path -LiteralPath $stage)) {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue};if ($locked) {$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+function Get-IISDiscoveryTargets($Manager) {
+    $found=New-Object 'System.Collections.Generic.List[string]'
+    foreach ($site in $Manager.Sites) {
+        foreach ($app in $site.Applications) {
+            $target=if ($app.Path -eq '/') {$site.Name} else {$site.Name+$app.Path};$found.Add($target)
+            foreach ($vd in $app.VirtualDirectories) {if ($vd.Path -ne '/') {$found.Add($site.Name+$app.Path.TrimEnd('/')+$vd.Path)}}
+        }
+    }
+    $initial=@($found.ToArray() | Sort-Object -Unique)
+    foreach ($target in $initial) {
+        try {
+            $r=Resolve-IISWebsite $target $Manager
+            if ((Test-Path -LiteralPath (Join-Path $r.Physical 'wp-config.php')) -or (Test-Path -LiteralPath (Join-Path $r.Physical 'configuration.php'))) {continue}
+            $front=@([pscustomobject]@{Path=$r.Physical;Target=$target;Depth=0})
+            while ($front.Count) {
+                $node=$front[0];$front=@($front | Select-Object -Skip 1)
+                if ($node.Depth -ge 2) {continue}
+                foreach ($d in (Get-ChildItem -LiteralPath $node.Path -Directory -Force -ErrorAction Stop)) {
+                    if ($d.Attributes -band [IO.FileAttributes]::ReparsePoint -or $d.Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._ -]*$') {continue}
+                    $child=$node.Target+'/'+$d.Name
+                    if ((Test-Path -LiteralPath (Join-Path $d.FullName 'wp-config.php')) -or (Test-Path -LiteralPath (Join-Path $d.FullName 'configuration.php'))) {$found.Add($child)}
+                    elseif ($d.Name -notin @('bin','App_Data','node_modules','images','uploads','assets','logs','cache','wp-content','wp-admin','wp-includes')) {$front+= [pscustomobject]@{Path=$d.FullName;Target=$child;Depth=($node.Depth+1)}}
+                }
+            }
+        } catch {Write-Warning "Discovery of child folders incomplete for $target."}
+    }
+    return @($found.ToArray() | Sort-Object -Unique)
+}
+function Write-CentralReport($Summary,[int]$Failures) {
+    $root=Join-Path $env:ProgramData 'PDWebsiteBackup'
+    Initialize-PrivateDirectory $root
+    $reports=Join-Path $root 'Reports';Initialize-PrivateDirectory $reports
+    $name='run-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.json'
+    $report=Join-Path $reports $name
+    $partialCount=@($Summary | Where-Object {$_.Status -eq 'PARTIAL'}).Count
+    [IO.File]::WriteAllText($report,(@{Version='4.9';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
+    Write-Host "Central report: $report"
+}
+function Show-CentralStatus {
+    $reports=Join-Path $env:ProgramData 'PDWebsiteBackup\Reports'
+    if (-not (Test-Path -LiteralPath $reports -PathType Container)) {Write-Host 'No V4 backup reports yet. Discovery and WhatIf do not create reports; legacy V2 reports are separate.';return}
+    Assert-ProtectedDirectory $reports
+    $latest=@{}
+    foreach ($f in (Get-ChildItem -LiteralPath $reports -Filter 'run-*.json' -File | Sort-Object Name -Descending)) {
+        Assert-NoReparsePath $f.FullName
+        try {$report=Get-Content -LiteralPath $f.FullName -Raw | ConvertFrom-Json} catch {Write-Warning 'Unreadable central report.';continue}
+        if ($report.BackupBase -ine $BackupBase) {continue}
+        foreach ($r in $report.Sites) {
+            $mode=if ($r.Mode) {[string]$r.Mode} elseif ($report.Mode) {[string]$report.Mode} elseif ($r.Status -eq 'FILES_ONLY') {'FilesOnly'} elseif ($r.Status -eq 'SUCCESS') {'Full'} else {'LegacyUnknown'}
+            if ($mode -notin @('Full','FilesOnly','DatabaseOnly','IISOnly','LegacyUnknown')) {continue}
+            if (($FilesOnly -or $DatabaseOnly -or $IISOnly) -and $mode -ne $BackupMode) {continue}
+            $reportKey=$r.Site+'|'+$mode
+            if (-not $latest.ContainsKey($reportKey)) {
+                $health=$r.Status;$age=[math]::Round(((Get-Date)-([datetimeoffset]::Parse([string]$report.Date).LocalDateTime)).TotalHours,1)
+                if ($mode -ne 'LegacyUnknown' -and $r.Destination -and
+                    ($health -eq (Get-ModeStatus $mode) -or ($mode -eq 'Full' -and $health -eq 'PARTIAL'))) {
+                    $expected=$health
+                    $sf=Join-Path $r.Destination (Get-ModeStatusName $mode)
+                    try {
+                        Assert-NoReparsePath $sf
+                        $m=Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+                        if ($m.Status -ne $expected -or ($m.Mode -and $m.Mode -ne $mode)) {$health='LATEST SITE RUN FAILED'}
+                        elseif ($m.Archives) {
+                            foreach ($a in $m.Archives) {
+                                if ($a.Folder -notin @('Database','Website','IIS') -or $a.Name -notmatch '^[A-Za-z0-9._-]+\.rar$') {$health='INVALID MANIFEST';break}
+                                $path=Join-Path (Join-Path $r.Destination $a.Folder) $a.Name
+                                if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or -not (Test-Path -LiteralPath "$path.sha256" -PathType Leaf)) {$health='MISSING ARCHIVE';break}
+                            }
+                        } else {$health='NON-V4 STATUS'}
+                    } catch {$health='STATUS UNAVAILABLE'}
+                    if ($health -eq 'SUCCESS' -and $mode -eq 'Full' -and $age -gt 30) {$health='STALE'}
+                }
+                $latest[$reportKey]=[pscustomobject]@{Site=$r.Site;Mode=$mode;Status=$health;LastReport=$report.Date;AgeHours=$age;Destination=$r.Destination;Reason=$r.Reason}
+            }
+        }
+    }
+    $latest.Values | Sort-Object Site,Mode | Format-Table -AutoSize -Wrap
+}
+# Main
+try {
+    if (-not [Environment]::Is64BitProcess) {throw 'Use 64-bit Windows PowerShell.'}
+    $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal=New-Object Security.Principal.WindowsPrincipal($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run as Administrator or SYSTEM.'}
+    if ($InteractiveRun) {
+        Write-Host "`n===== PD WEBSITE BACKUP V4.9 =====" -ForegroundColor Cyan
+        Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
+        $promptManager=New-Object Microsoft.Web.Administration.ServerManager
+        try {
+            Write-Host 'Available IIS sites and discovered applications:'
+            Get-IISDiscoveryTargets $promptManager | ForEach-Object {Write-Host "  $_"}
+        } finally {$promptManager.Dispose()}
+        do {
+            $answer=Read-Host 'Enter IIS site(s) or site/app, comma separated (* for all; Q to quit)'
+            if ($answer -eq 'Q') {exit 0}
+            $Sites=@($answer -split ',' | ForEach-Object {$_.Trim()} | Where-Object {$_})
+            if (-not $Sites.Count) {Write-Warning 'Enter at least one target.'}
+        } until ($Sites.Count)
+        do {
+            $answer=Read-Host 'Enter local backup path [D:\backup] (Q to quit)'
+            if ($answer -eq 'Q') {exit 0}
+            $BackupBase=if ([string]::IsNullOrWhiteSpace($answer)) {'D:\backup'} else {$answer.Trim()}
+            $validPath=$BackupBase -match '^[A-Za-z]:\\'
+            if ($validPath) {
+                try {$BackupBase=[IO.Path]::GetFullPath($BackupBase);Assert-NoReparsePath $BackupBase} catch {$validPath=$false}
+            }
+            if (-not $validPath) {Write-Warning 'Enter a valid absolute local path without reparse points.'}
+        } until ($validPath)
+        Write-Host "`n1. Full: website files + IIS + databases when resolved"
+        Write-Host '2. FilesOnly: website files + IIS'
+        Write-Host '3. DatabaseOnly: databases only'
+        Write-Host '4. IISOnly: IIS configuration only'
+        do {
+            $choice=Read-Host 'Choose backup mode (1-4; Q to quit)'
+            if ($choice -eq 'Q') {exit 0}
+            if ($choice -notin @('1','2','3','4')) {Write-Warning 'Choose 1, 2, 3 or 4.'}
+        } until ($choice -in @('1','2','3','4'))
+        $FilesOnly=($choice -eq '2')
+        $DatabaseOnly=($choice -eq '3')
+        $IISOnly=($choice -eq '4')
+    }
+    if (@(@($FilesOnly,$DatabaseOnly,$IISOnly) | Where-Object {$_}).Count -gt 1) {throw 'Choose only one of -FilesOnly, -DatabaseOnly or -IISOnly.'}
+    if ($TestSqlConnection -and ($Discover -or $WhatIf -or $FilesOnly -or $DatabaseOnly -or $IISOnly -or $ShowStatus)) {
+        throw 'Use -TestSqlConnection by itself with explicit IIS site names.'
+    }
+    if (($TestSqlConnection -or $LocalSqlWindowsAuth) -and (-not $Sites.Count -or (($Sites -join ',') -split ',' | ForEach-Object {$_.Trim()}) -contains '*')) {
+        throw 'Specify explicit IIS site names for SQL testing or local SQL mode; wildcard is not supported.'
+    }
+    if ($LocalSqlWindowsAuth -and ($FilesOnly -or $IISOnly -or $ShowStatus)) {
+        throw '-LocalSqlWindowsAuth requires a mode that uses SQL Server.'
+    }
+    if ($PSBoundParameters.ContainsKey('ExcludeLocalSqlDatabase')) {
+        $explicitSites=@($Sites | ForEach-Object {$_ -split ','} | ForEach-Object {$_.Trim()} | Where-Object {$_})
+        if (-not $LocalSqlWindowsAuth -or $explicitSites.Count -ne 1 -or $explicitSites[0] -eq '*' -or $DatabaseOnly -or $Discover) {
+            throw '-ExcludeLocalSqlDatabase requires -LocalSqlWindowsAuth, one explicit site, and Full, -WhatIf, or -TestSqlConnection.'
+        }
+        if (-not @($ExcludeLocalSqlDatabase | Where-Object {$_}).Count) { throw 'At least one explicit SQL database name is required.' }
+    }
+    $BackupMode=if ($FilesOnly) {'FilesOnly'} elseif ($DatabaseOnly) {'DatabaseOnly'} elseif ($IISOnly) {'IISOnly'} else {'Full'}
+    if ($BackupBase -notmatch '^[A-Za-z]:\\') {throw 'BackupBase must be an absolute local path.'}
+    $BackupBase=[IO.Path]::GetFullPath($BackupBase);Assert-NoReparsePath $BackupBase
+    if ($ShowStatus) {Show-CentralStatus;exit 0}
+    $ProgramFolders=@($env:ProgramW6432,$env:ProgramFiles,${env:ProgramFiles(x86)}) | Where-Object {$_} | Sort-Object -Unique
+    $rar=$ProgramFolders | ForEach-Object {Join-Path $_ 'WinRAR\rar.exe'} | Where-Object {Test-Path -LiteralPath $_ -PathType Leaf} | Select-Object -First 1
+    if (-not $rar -and -not ($Discover -or $WhatIf -or $TestSqlConnection)) {
+        foreach ($folder in $ProgramFolders) {
+            $candidate=Get-ChildItem -LiteralPath $folder -Filter 'rar.exe' -Recurse -File -ErrorAction SilentlyContinue | Where-Object {$_.VersionInfo.ProductName -match 'WinRAR'} | Select-Object -First 1
+            if ($candidate) {$rar=$candidate.FullName;break}
+        }
+    }
+    if (-not $rar -and -not ($Discover -or $WhatIf -or $TestSqlConnection)) {throw 'rar.exe not found in Program Files\WinRAR.'}
+    Add-Type -AssemblyName System.Data
+    Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
+    $manager=New-Object Microsoft.Web.Administration.ServerManager
+    $failed=0;$summary=@();$script:DatabaseCache=New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    try {
+        $targets=@($Sites | ForEach-Object {$_ -split ','} | ForEach-Object {$_.Trim()} | Where-Object {$_} | Select-Object -Unique)
+        if ($targets -contains '*' -or ($Discover -and -not $targets.Count)) {
+            $targets=@(Get-IISDiscoveryTargets $manager)
+        }
+        if (-not $targets.Count) {throw 'Specify site names or -Discover.'}
+        foreach ($target in $targets) {
+            $r=$null;$dest='';$plan=$null;$names=''
+            try {
+                $r=Resolve-IISWebsite $target $manager
+                if ($TestSqlConnection) {
+                    $plan=Get-SiteBackupPlan $r $manager 'DatabaseOnly'
+                    if ($LocalSqlWindowsAuth) { Set-LocalSqlWindowsAuth $plan $env:COMPUTERNAME }
+                    if ($ExcludeLocalSqlDatabase.Count) {
+                        Set-ExplicitLocalSqlExclusions $plan $ExcludeLocalSqlDatabase
+                    }
+                    if ($LocalSqlWindowsAuth) {
+                        Set-LocalSqlCatalogCoverage $plan
+                        $coverageWarning=Get-DatabaseCoverageWarning $plan
+                        if ($coverageWarning) { Write-Warning $coverageWarning }
+                    }
+                    $checks=@(Test-SiteSqlConnections $plan)
+                    Write-Host "${target}: SQL connection test only; no backup was created."
+                    $checks | Format-Table Database,Status,Reason -AutoSize -Wrap
+                    if (@($checks | Where-Object {$_.Status -eq 'FAILED'}).Count) { $failed++ }
+                    continue
+                }
+                $dest=Join-Path $BackupBase $r.Site;if ($r.SubPath) {$dest=Join-Path $dest ($r.SubPath.Replace('/','\'))}
+                $dest=[IO.Path]::GetFullPath($dest);$src=$r.Physical.TrimEnd('\')+'\';$dst=$dest.TrimEnd('\')+'\'
+                if ($src.StartsWith($dst,[StringComparison]::OrdinalIgnoreCase) -or $dst.StartsWith($src,[StringComparison]::OrdinalIgnoreCase)) {throw 'Source and backup paths overlap.'}
+                Assert-NoReparsePath $dest
+                if ($BackupMode -ne 'IISOnly') {Assert-NoReparseTree $r.Physical}
+                $plan=Get-SiteBackupPlan $r $manager $BackupMode -DiscoveryOnly:$Discover
+                if ($LocalSqlWindowsAuth) { Set-LocalSqlWindowsAuth $plan $env:COMPUTERNAME }
+                if ($ExcludeLocalSqlDatabase.Count) { Set-ExplicitLocalSqlExclusions $plan $ExcludeLocalSqlDatabase }
+                if ($LocalSqlWindowsAuth -and $BackupMode -eq 'Full' -and -not ($Discover -or $WhatIf)) { Set-LocalSqlCatalogCoverage $plan }
                 $names=(@($plan.Databases | ForEach-Object {
                     if ($_.Engine -eq 'MySQL') {"MySQL/MariaDB:$($_.Name)@$($_.Host):$($_.Port)"}
                     elseif ($_.Engine -eq 'SQLServer') {"SQLServer:$($_.Name)@$($_.Server)"}

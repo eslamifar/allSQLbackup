@@ -1,4 +1,4 @@
-# PD Website Backup (IIS) — V4.8
+# PD Website Backup (IIS) — V4.9
 
 Standalone website and database backup utility for Windows IIS. It is separate from the allSQLbackup application and does not require building that application.
 
@@ -50,6 +50,15 @@ For a backup running **on the same Windows computer as the default SQL Server in
 ```
 
 This opt-in accepts only supported local default-instance aliases already discovered in the site configuration (such as `.`), rejects configured failover partners, and builds a new `lpc:` connection without the website's SQL username or password. It verifies the local machine, default instance, database and Shared Memory before making the backup. It does not fall back to TCP, change the application's configuration, or alter the default SQL connection behavior. Run the test and backup as the intended Windows account; the test does not prove BACKUP or VERIFYONLY permissions. Remote SQL instances are not supported by this standalone script and should not use this flag.
+
+Local Full runs can continue when the default-instance catalog, queried with sufficient metadata permissions, confirms a configured database does not exist. The remaining archives are published and the report is **PARTIAL**. An offline but present database, a failed login, or a name hidden from a restricted account is never treated as proof of absence. `-WhatIf` does not query SQL.
+
+For a one-off local Full job, if you have independently confirmed a discovered database should not be included, name it explicitly with `-ExcludeLocalSqlDatabase`. A successful run with exclusions is always **PARTIAL**. The report lists the omitted names, retention is skipped, and failures backing up any remaining database still fail the run. Prefer a separate backup root to keep this PARTIAL result separate from the most recent complete backup. Do not copy exclusions into a recurring job without reviewing them.
+
+```powershell
+.\BackupWebsite.ps1 'example.com' -TestSqlConnection -LocalSqlWindowsAuth -ExcludeLocalSqlDatabase 'old-catalog,retired-catalog'
+.\BackupWebsite.ps1 'example.com' 'D:\backup-one-off' -LocalSqlWindowsAuth -ExcludeLocalSqlDatabase 'old-catalog,retired-catalog'
+```
 
 Run an actual backup:
 
