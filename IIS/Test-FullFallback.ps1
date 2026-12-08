@@ -90,6 +90,10 @@ try {
         [IO.File]::WriteAllText($File,'synthetic SQL backup')
         return [pscustomobject]@{Engine='SQLServer';Version='16.0'}
     }
+    function Invoke-Checked([string]$Exe,[string[]]$Arguments) {
+        if ($Arguments[0] -ne 'e') {throw 'Unexpected native operation in fixture.'}
+        [IO.File]::WriteAllText((Join-Path (Get-Location).Path 'database.bak'),'synthetic SQL backup')
+    }
     $excludedDest=Join-Path $root 'backup-with-exclusions'
     Invoke-SiteBackup $resolved $explicit $excludedDest
     $excludedStatus=Get-Content -LiteralPath (Join-Path $excludedDest 'last-status.json') -Raw | ConvertFrom-Json
