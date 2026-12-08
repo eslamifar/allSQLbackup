@@ -21,3 +21,4 @@ jobs:
           }
           & .\IIS\Test-CmsDiscovery.ps1
           & .\IIS\Test-FullFallback.ps1
+          & .\IIS\Test-SqlConnection.ps1

@@ -1,4 +1,4 @@
-# PD Website Backup (IIS) — V4.6
+# PD Website Backup (IIS) — V4.7
 
 Standalone website and database backup utility for Windows IIS. It is separate from the allSQLbackup application and does not require building that application.
 
@@ -33,6 +33,14 @@ Run discovery first:
 ```
 
 Both modes inspect IIS and configuration without database logins or backup writes. `PLAN` means discovery succeeded, not that backup or restore has been tested. In a Full `-WhatIf`, `PLAN_WITH_WARNINGS` means files and IIS are planned but database coverage is incomplete. `-Discover` and `-DatabaseOnly -WhatIf` still report unresolved configurations as `UNRESOLVED`.
+
+To check SQL Server connectivity without running a backup:
+
+```powershell
+.\BackupWebsite.ps1 'example.com' -TestSqlConnection
+```
+
+Run the check on the IIS server as the same Windows account that runs the failing backup. It opens each discovered SQL Server database for the named site and checks the instance and database identity with a read-only query. It does not probe MySQL/SQLite, require WinRAR, create archives, update reports or test backup/restore permissions. A database connection or identity failure returns a nonzero exit code; the output shows the database and available SQL/provider error numbers without printing credentials or raw provider messages. No encryption or certificate validation settings are relaxed.
 
 Run an actual backup:
 
