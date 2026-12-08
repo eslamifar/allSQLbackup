@@ -1,4 +1,4 @@
-# PD Website Backup (IIS) — V4.7
+# PD Website Backup (IIS) — V4.8
 
 Standalone website and database backup utility for Windows IIS. It is separate from the allSQLbackup application and does not require building that application.
 
@@ -41,6 +41,15 @@ To check SQL Server connectivity without running a backup:
 ```
 
 Run the check on the IIS server as the same Windows account that runs the failing backup. It opens each discovered SQL Server database for the named site and checks the instance and database identity with a read-only query. It does not probe MySQL/SQLite, require WinRAR, create archives, update reports or test backup/restore permissions. A database connection or identity failure returns a nonzero exit code; the output shows the database and available SQL/provider error numbers without printing credentials or raw provider messages. No encryption or certificate validation settings are relaxed.
+
+For a backup running **on the same Windows computer as the default SQL Server instance**, you can explicitly opt in to Windows authentication over Shared Memory:
+
+```powershell
+.\BackupWebsite.ps1 'example.com' -TestSqlConnection -LocalSqlWindowsAuth
+.\BackupWebsite.ps1 'example.com' 'D:\backup' -LocalSqlWindowsAuth
+```
+
+This opt-in accepts only supported local default-instance aliases already discovered in the site configuration (such as `.`), rejects configured failover partners, and builds a new `lpc:` connection without the website's SQL username or password. It verifies the local machine, default instance, database and Shared Memory before making the backup. It does not fall back to TCP, change the application's configuration, or alter the default SQL connection behavior. Run the test and backup as the intended Windows account; the test does not prove BACKUP or VERIFYONLY permissions. Remote SQL instances are not supported by this standalone script and should not use this flag.
 
 Run an actual backup:
 
