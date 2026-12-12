@@ -1,4 +1,4 @@
-﻿# PD Website Backup V4.9 - Windows PowerShell 5.1 (64-bit)
+﻿# PD Website Backup V4.10 - Windows PowerShell 5.1 (64-bit)
 # Usage: .\BackupWebsite.ps1 'site1,site2/subfolder' 'D:\backup'
 # No arguments: prompt for target sites, destination and backup mode.
 # Run as Administrator or SYSTEM. No scheduled tasks are created by this file.
@@ -20,7 +20,9 @@ param(
     [switch]$Discover, [switch]$WhatIf, [switch]$FilesOnly,
     [switch]$DatabaseOnly, [switch]$IISOnly, [Alias('Status')][switch]$ShowStatus,
     [switch]$TestSqlConnection, [switch]$LocalSqlWindowsAuth,
-    [string[]]$ExcludeLocalSqlDatabase = @()
+    [string[]]$ExcludeLocalSqlDatabase = @(),
+    [pscredential]$MySqlBackupCredential, [hashtable]$MySqlExpectedObjects,
+    [switch]$MySqlWritersQuiesced
 )
 $ErrorActionPreference = 'Stop'
 $BackupMode = 'Full'
@@ -127,7 +129,7 @@ function Resolve-IISWebsite([string]$Target, $Manager) {
     $physical = [Environment]::ExpandEnvironmentVariables($mapping.Physical)
     $tail = $urlPath.Substring($(if ($mapping.Virtual -eq '/') { 1 } else { $mapping.Virtual.Length })).Trim('/')
     if ($tail) { $physical = Join-Path $physical ($tail.Replace('/','\')) }
-    if ($physical -notmatch '^[A-Za-z]:\\') { throw 'Only local drive paths are supported in V4.9.' }
+    if ($physical -notmatch '^[A-Za-z]:\\') { throw 'Only local drive paths are supported in V4.10.' }
     $physical = [IO.Path]::GetFullPath($physical)
     Assert-NoReparsePath $physical
     if (-not (Test-Path -LiteralPath $physical -PathType Container)) { throw "Website directory not found: $physical" }
@@ -501,6 +503,7 @@ function Find-MySqlClient([string]$OptionFile,[string]$Database,[string]$HostNam
     ) | Sort-Object Mysql -Unique
     if (-not $clients) { throw 'No MySQL client and mysqldump pair found in Program Files.' }
     $serverVersion = $null
+    $safeProbeFailure = $null
     foreach ($client in $clients) {
         $old = $ErrorActionPreference
         try {
@@ -508,12 +511,13 @@ function Find-MySqlClient([string]$OptionFile,[string]$Database,[string]$HostNam
             $out = @(& $client.Mysql "--defaults-file=$OptionFile" '--protocol=TCP' "--host=$HostName" "--port=$Port" "--database=$Database" '--connect-timeout=8' '--batch' '--skip-column-names' '--raw' '--execute=SELECT VERSION()' 2>&1)
             $rc = $LASTEXITCODE
         } finally { $ErrorActionPreference = $old }
+        if ($rc -ne 0) {$safeProbeFailure=Get-MySqlNativeFailure $out $rc 'version probe'}
         if ($rc -eq 0) {
             $serverVersion = ($out | ForEach-Object { [string]$_ } | Where-Object { $_ -match '^\d+\.\d+\.\d+' } | Select-Object -First 1)
             if ($serverVersion) { break }
         }
     }
-    if (-not $serverVersion) { throw 'Database version probe failed. Check CMS credentials, connection and MySQL permissions.' }
+    if (-not $serverVersion) { if ($safeProbeFailure) {throw $safeProbeFailure}; throw 'MySQL version probe returned no valid version.' }
     if ($serverVersion -match 'MariaDB') {
         $maria=@($clients | Where-Object {$_.Family -eq 'MariaDB'})
         if (-not $maria.Count) {throw 'MariaDB server detected but no MariaDB client/dump installed.'}
@@ -821,26 +825,116 @@ function Invoke-Checked([string]$Exe,[string[]]$Arguments) {
     }
     return ,$output
 }
+function Get-MySqlNativeFailure([object[]]$Output,[int]$ExitCode,[string]$Phase) {
+    # Never emit a native line, an argument, a path, a username, or an object name.
+    $detail=($Output | ForEach-Object {[string]$_}) -join "`n"
+    $safeCode=[regex]::Match($detail,'(?i)\b(?:Got error:|ERROR|Error:|mysqldump:)\s*(1044|1045|1049|1064|1142|1143|1227|1370|1449|1698|2002|2003|2026|2059|2061)\b')
+    $code=$safeCode.Groups[1].Value
+    $hint=switch -Regex ($detail) {
+        '(?i)SHOW_ROUTINE|SHOW CREATE (?:FUNCTION|PROCEDURE)|insufficient privileges.{0,60}routine|routine.{0,60}(?:access denied|insufficient privileges)' {'Routine definitions are not readable. Check ownership or the DBA-approved backup identity and visibility.';break}
+        '(?i)\bLOCK TABLES\b' {'Check LOCK TABLES and SELECT for this schema; do not skip locking for mixed engines.';break}
+        '(?i)\bEVENT\b.{0,60}(?:denied|privilege)|(?:denied|privilege).{0,80}\bEVENT\b|\bSHOW EVENTS\b' {'Check schema EVENT access and event visibility.';break}
+        '(?i)\bSHOW (?:CREATE )?VIEW\b|\bSHOW VIEW\b' {'Check SHOW VIEW and dependent objects for the backup identity.';break}
+        '(?i)\bTRIGGER\b.{0,70}(?:denied|privilege)|\bSHOW TRIGGERS\b' {'Check schema TRIGGER visibility for the backup identity.';break}
+        '(?i)\bPROCESS\b.{0,80}(?:privilege|right)|\btablespaces?\b' {'Check tablespace options and the verified matching backup client before granting privileges.';break}
+        '(?i)unknown (?:option|variable)|not recognized' {'Check the installed dump client and its supported options.';break}
+        '(?i)\b(?:1045|1698|2059|2061)\b|authentication plugin' {'Check the backup credential, allowed host, and authentication compatibility.';break}
+        '(?i)\b(?:2002|2003|2026)\b|SSL connection error' {'Check the discovered MySQL instance, port, listener and TLS policy.';break}
+        '(?i)\b1449\b|definer.{0,60}does not exist' {'Check stored-object definers on the source; do not omit affected objects.';break}
+        default {'Review that phase locally with the matching client and dedicated backup identity.'}
+    }
+    $suffix=if ($code) {"; database error $code"} else {''}
+    return "MySQL $Phase failed (exit $ExitCode$suffix). $hint Native output suppressed."
+}
+function Invoke-MySqlNative([string]$Exe,[string[]]$Arguments,[ValidateSet('version probe','size probe','metadata probe','engine probe','dump')][string]$Phase) {
+    $old=$ErrorActionPreference
+    try {
+        $ErrorActionPreference='Continue'
+        $output=@(& $Exe @Arguments 2>&1)
+        $rc=$LASTEXITCODE
+    } catch {throw "MySQL $Phase could not start; native output suppressed."}
+    finally {$ErrorActionPreference=$old}
+    if ($rc -ne 0 -or ($Phase -eq 'dump' -and @($output | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count)) {
+        throw (Get-MySqlNativeFailure $output $rc $Phase)
+    }
+    return ,$output
+}
+function Get-MySqlDumpArguments([string]$OptionFile,[string]$Series,[string]$Database,[string]$File) {
+    # Keep one-schema locking for mixed engines. Never retry with --force or silently omit stored objects.
+    $args=@("--defaults-file=$OptionFile",'--protocol=TCP','--default-character-set=utf8mb4','--lock-tables','--quick','--hex-blob','--triggers','--routines','--events','--comments','--dump-date')
+    if ($Series -in @('5.7','8.0')) {$args+=@('--no-tablespaces','--set-gtid-purged=OFF');if ($Series -eq '8.0') {$args+='--column-statistics=0'}}
+    elseif ($Series -ne 'MariaDB') {throw 'No verified dump option profile for this MySQL client.'}
+    return ($args+@("--result-file=$File",'--databases',$Database))
+}
+function Assert-MySqlBackupMetadata($Client,[string[]]$Base,[hashtable]$Expected) {
+    $sql='SELECT (SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA=DATABASE()),(SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()),(SELECT COUNT(*) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA=DATABASE() AND ROUTINE_DEFINITION IS NOT NULL),(SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE() AND EVENT_DEFINITION IS NOT NULL)'
+    $rows=Invoke-MySqlNative $Client.Mysql ($Base+@("--execute=$sql")) 'metadata probe'
+    $row=@($rows | Where-Object { [string]$_ -match '^\d+\t\d+\t\d+\t\d+$' })
+    if ($row.Count -ne 1) {throw 'MySQL backup metadata probe returned no valid count row.'}
+    $counts=([string]$row[0]) -split "`t"
+    $labels=@('Views','Triggers','Routines','Events')
+    for ($i=0;$i -lt $labels.Count;$i++) {
+        $label=$labels[$i]
+        if ([long]$counts[$i] -ne [long]$Expected[$label]) {
+            throw "MySQL backup $label count differs from the DBA baseline. Fix metadata visibility or refresh the verified baseline; no dump published."
+        }
+    }
+}
+function Set-MySqlBackupIdentity($Plan,[pscredential]$Credential,[hashtable]$Expected,[bool]$WritersQuiesced) {
+    $targets=@($Plan.Databases | Where-Object {$_.Engine -eq 'MySQL'})
+    if ($targets.Count -ne 1 -or @($Plan.Databases).Count -ne 1 -or $Plan.Issues) {throw 'The dedicated MySQL backup identity requires exactly one resolved database and no discovery warnings.'}
+    $user=$Credential.UserName
+    if ($user -notmatch '^[A-Za-z0-9_-]{1,32}$' -or $user -ieq 'root' -or $user -ieq $targets[0].User -or -not $Credential.Password.Length) {
+        throw 'Supply a distinct non-root MySQL backup credential, not the application credential.'
+    }
+    $labels=@('Views','Triggers','Routines','Events')
+    if (-not $Expected -or $Expected.Count -ne 4 -or @($labels | Where-Object {-not $Expected.ContainsKey($_) -or [string]$Expected[$_] -notmatch '^\d{1,9}$'}).Count) {
+        throw 'Supply DBA-verified counts for Views, Triggers, Routines and Events in -MySqlExpectedObjects.'
+    }
+    $targets[0].User=$user
+    $targets[0].Password=$Credential.GetNetworkCredential().Password
+    $targets[0] | Add-Member -NotePropertyName BackupExpectedObjects -NotePropertyValue $Expected -Force
+    $targets[0] | Add-Member -NotePropertyName BackupWritersQuiesced -NotePropertyValue $WritersQuiesced -Force
+}
 function New-MySqlDump($Db,[string]$Stage,[string]$File) {
     $opt=Join-Path $Stage ([guid]::NewGuid().ToString('N')+'.cnf')
-    $text="[client]`nprotocol=tcp`n"+'host='+(Quote-MySqlOption $Db.Host)+"`nport=$($Db.Port)`n"+'user='+(Quote-MySqlOption $Db.User)+"`n"+'password='+(Quote-MySqlOption $Db.Password)+"`n"
-    [IO.File]::WriteAllText($opt,$text,$Utf8);$text=$null
+    $oldLogin=[Environment]::GetEnvironmentVariable('MYSQL_TEST_LOGIN_FILE','Process')
+    $oldPwd=[Environment]::GetEnvironmentVariable('MYSQL_PWD','Process')
     try {
+        # MySQL can still read a login-path file with --defaults-file. Isolate that lookup.
+        [Environment]::SetEnvironmentVariable('MYSQL_TEST_LOGIN_FILE',("$opt.login"),'Process')
+        [Environment]::SetEnvironmentVariable('MYSQL_PWD',$null,'Process')
+        $text="[client]`nprotocol=tcp`n"+'host='+(Quote-MySqlOption $Db.Host)+"`nport=$($Db.Port)`n"+'user='+(Quote-MySqlOption $Db.User)+"`n"+'password='+(Quote-MySqlOption $Db.Password)+"`n"
+        [IO.File]::WriteAllText($opt,$text,$Utf8);$text=$null
         $client=Find-MySqlClient $opt $Db.Name $Db.Host $Db.Port
-        $args=@("--defaults-file=$opt",'--protocol=TCP','--default-character-set=utf8mb4','--lock-tables','--quick','--hex-blob','--triggers','--routines','--events','--comments','--dump-date')
-        if ($client.Series -ne 'MariaDB') {$args+=@('--no-tablespaces','--set-gtid-purged=OFF');if ($client.Series -eq '8.0') {$args+='--column-statistics=0'}}
-        $size=Invoke-Checked $client.Mysql @("--defaults-file=$opt",'--protocol=TCP',"--database=$($Db.Name)",'--batch','--skip-column-names','--raw','--execute=SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()')
+        $base=@("--defaults-file=$opt",'--protocol=TCP',"--database=$($Db.Name)",'--batch','--skip-column-names','--raw')
+        $expected=$Db.BackupExpectedObjects
+        if ($expected) {
+            $engines=Invoke-MySqlNative $client.Mysql ($base+@('--execute=SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE=''BASE TABLE'' AND (ENGINE IS NULL OR UPPER(ENGINE) <> ''INNODB'')')) 'engine probe'
+            $engineRows=@($engines | Where-Object {[string]$_ -match '^\d+$'})
+            if ($engineRows.Count -ne 1) {throw 'MySQL storage engine probe failed.'}
+            if ([long]$engineRows[0] -gt 0 -and -not $Db.BackupWritersQuiesced) {
+                throw 'MySQL non-InnoDB tables found. Quiesce application writes and scheduled database jobs for the full dump, then confirm with -MySqlWritersQuiesced.'
+            }
+            Assert-MySqlBackupMetadata $client $base $expected
+        }
+        $size=Invoke-MySqlNative $client.Mysql ($base+@('--execute=SELECT COALESCE(SUM(DATA_LENGTH+INDEX_LENGTH),0) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()')) 'size probe'
         $estimate=@($size | ForEach-Object {[string]$_} | Where-Object {$_ -match '^\d+$'}) | Select-Object -First 1
-        if (-not $estimate) {throw 'Database size probe failed.'}
+        if (-not $estimate) {throw 'MySQL database size probe failed.'}
         Assert-FreeBytes $Stage (($MinFreeSpaceGB * 1GB)+5*[long]$estimate)
         Write-Host "Database server: $($client.Version) | dump: $($client.Dump)"
-
-        $args+=@('--databases',$Db.Name,"--result-file=$File")
-        $null=Invoke-Checked $client.Dump $args
+        $args=Get-MySqlDumpArguments $opt $client.Series $Db.Name $File
+        $null=Invoke-MySqlNative $client.Dump $args 'dump'
         if (-not ((Get-Content -LiteralPath $File -Tail 10) -match 'Dump completed on')) {throw 'Database dump completion marker missing.'}
+        if ($expected) {Assert-MySqlBackupMetadata $client $base $expected}
         $engine=if ($client.Series -eq 'MariaDB') {'MariaDB'} else {'MySQL'}
         return [pscustomobject]@{Engine=$engine;Version=$client.Version}
-    } finally {Remove-Item -LiteralPath $opt -Force -ErrorAction SilentlyContinue}
+    } finally {
+        [Environment]::SetEnvironmentVariable('MYSQL_TEST_LOGIN_FILE',$oldLogin,'Process')
+        [Environment]::SetEnvironmentVariable('MYSQL_PWD',$oldPwd,'Process')
+        try {if (Test-Path -LiteralPath $opt) {Remove-Item -LiteralPath $opt -Force -ErrorAction Stop}}
+        catch {throw 'MySQL temporary option-file cleanup failed; inspect the restricted staging directory locally.'}
+    }
 }
 function Set-LocalSqlWindowsAuth($Plan,[string]$ComputerName) {
     if ($ComputerName -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,62}$') { throw 'Local computer name is invalid.' }
@@ -1243,7 +1337,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
             $cmsCoverage=Get-CmsFileCoverageNote $Plan.Platform
             if ($cmsCoverage) { $coverage+=' '+$cmsCoverage }
         }
-        $manifest=[ordered]@{Version='4.9';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
+        $manifest=[ordered]@{Version='4.10';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
         if ($reason) {
             $manifest['Reason']=$reason
             $manifest['Retention']='SKIPPED_PARTIAL'
@@ -1259,7 +1353,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
         if (-not $committed) {foreach ($f in $created) {Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue}}
         $failure=$_.Exception.Message
         if ($logReady) {try {Log ('BACKUP FAILED: '+$failure)} catch {}}
-        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.9';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
+        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.10';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
         throw
     } finally {if ($stageCreated -and $stage -and (Test-Path -LiteralPath $stage)) {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue};if ($locked) {$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
@@ -1298,7 +1392,7 @@ function Write-CentralReport($Summary,[int]$Failures) {
     $name='run-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.json'
     $report=Join-Path $reports $name
     $partialCount=@($Summary | Where-Object {$_.Status -eq 'PARTIAL'}).Count
-    [IO.File]::WriteAllText($report,(@{Version='4.9';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
+    [IO.File]::WriteAllText($report,(@{Version='4.10';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
     Write-Host "Central report: $report"
 }
 function Show-CentralStatus {
@@ -1348,7 +1442,7 @@ try {
     $principal=New-Object Security.Principal.WindowsPrincipal($identity)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run as Administrator or SYSTEM.'}
     if ($InteractiveRun) {
-        Write-Host "`n===== PD WEBSITE BACKUP V4.9 =====" -ForegroundColor Cyan
+        Write-Host "`n===== PD WEBSITE BACKUP V4.10 =====" -ForegroundColor Cyan
         Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
         $promptManager=New-Object Microsoft.Web.Administration.ServerManager
         try {
@@ -1383,6 +1477,14 @@ try {
         $FilesOnly=($choice -eq '2')
         $DatabaseOnly=($choice -eq '3')
         $IISOnly=($choice -eq '4')
+    }
+    if ($MySqlBackupCredential -or $MySqlExpectedObjects -or $MySqlWritersQuiesced) {
+        $explicitMySqlSites=@($Sites | ForEach-Object {$_ -split ','} | ForEach-Object {$_.Trim()} | Where-Object {$_})
+        if (-not $MySqlBackupCredential -or -not $MySqlExpectedObjects -or $explicitMySqlSites.Count -ne 1 -or
+            $explicitMySqlSites[0] -eq '*' -or $Discover -or $WhatIf -or $FilesOnly -or $IISOnly -or
+            $ShowStatus -or $TestSqlConnection -or $LocalSqlWindowsAuth) {
+            throw 'Dedicated MySQL backup requires one explicit site, a credential and expected object counts, in Full or DatabaseOnly mode.'
+        }
     }
     if (@(@($FilesOnly,$DatabaseOnly,$IISOnly) | Where-Object {$_}).Count -gt 1) {throw 'Choose only one of -FilesOnly, -DatabaseOnly or -IISOnly.'}
     if ($TestSqlConnection -and ($Discover -or $WhatIf -or $FilesOnly -or $DatabaseOnly -or $IISOnly -or $ShowStatus)) {
@@ -1451,6 +1553,7 @@ try {
                 Assert-NoReparsePath $dest
                 if ($BackupMode -ne 'IISOnly') {Assert-NoReparseTree $r.Physical}
                 $plan=Get-SiteBackupPlan $r $manager $BackupMode -DiscoveryOnly:$Discover
+                if ($MySqlBackupCredential) { Set-MySqlBackupIdentity $plan $MySqlBackupCredential $MySqlExpectedObjects ([bool]$MySqlWritersQuiesced) }
                 if ($LocalSqlWindowsAuth) { Set-LocalSqlWindowsAuth $plan $env:COMPUTERNAME }
                 if ($ExcludeLocalSqlDatabase.Count) { Set-ExplicitLocalSqlExclusions $plan $ExcludeLocalSqlDatabase }
                 if ($LocalSqlWindowsAuth -and $BackupMode -eq 'Full' -and -not ($Discover -or $WhatIf)) { Set-LocalSqlCatalogCoverage $plan }

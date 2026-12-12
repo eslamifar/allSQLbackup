@@ -22,3 +22,11 @@ jobs:
           & .\IIS\Test-CmsDiscovery.ps1
           & .\IIS\Test-FullFallback.ps1
           & .\IIS\Test-SqlConnection.ps1
+          & .\IIS\Test-MySqlBackup.ps1
+  mysql-disposable-restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restricted MySQL 8.0.41 dump and restore
+        run: bash IIS/Test-MySqlBackupLab.sh
