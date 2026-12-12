@@ -29,11 +29,11 @@ CREATE SQL SECURITY INVOKER VIEW sample_view AS SELECT id FROM tx;
 CREATE TRIGGER sample_trigger BEFORE INSERT ON tx FOR EACH ROW SET NEW.id = ABS(NEW.id);
 CREATE FUNCTION sample_f() RETURNS INT DETERMINISTIC NO SQL RETURN 17;
 CREATE EVENT sample_event ON SCHEDULE EVERY 1 YEAR DO INSERT IGNORE INTO tx VALUES (19);
-CREATE USER 'pd_app'@'localhost' IDENTIFIED BY 'fixture_app_only';
-GRANT SELECT, INSERT, UPDATE, DELETE ON pd_fixture.* TO 'pd_app'@'localhost';
-CREATE USER 'pd_backup'@'localhost' IDENTIFIED BY 'fixture_backup_only';
-GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON pd_fixture.* TO 'pd_backup'@'localhost';
-GRANT SHOW_ROUTINE ON *.* TO 'pd_backup'@'localhost';
+CREATE USER 'pd_app'@'127.0.0.1' IDENTIFIED BY 'fixture_app_only';
+GRANT SELECT, INSERT, UPDATE, DELETE ON pd_fixture.* TO 'pd_app'@'127.0.0.1';
+CREATE USER 'pd_backup'@'127.0.0.1' IDENTIFIED BY 'fixture_backup_only';
+GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON pd_fixture.* TO 'pd_backup'@'127.0.0.1';
+GRANT SHOW_ROUTINE ON *.* TO 'pd_backup'@'127.0.0.1';
 SQL
 printf '#!/usr/bin/env bash\nexec docker exec %q mysql "$@"\n' "$source_db" > "$lab/mysql"
 printf '#!/usr/bin/env bash\nexec docker exec %q mysqldump "$@"\n' "$source_db" > "$lab/mysqldump"
