@@ -8,7 +8,12 @@ $functions=@($ast.EndBlock.Statements | Where-Object {$_ -is [System.Management.
 function Assert-Rejected([scriptblock]$Operation,[string]$Expected) {
     $message=''
     try {$null=& $Operation} catch {$message=$_.Exception.Message}
-    if ($message -notmatch $Expected -or $message -match 'FAKE_SECRET') {throw 'Expected a safe matching diagnostic.'}
+    if ($message -match 'FAKE_SECRET') {throw 'Diagnostic contained the synthetic secret.'}
+    if ($message -notmatch $Expected) {
+        # The integration environment uses only fixed, disposable data and credentials.
+        $safe=if ($message -match '^(MySQL|Supply|No verified)' -and $message -notmatch 'fixture_(admin|app|backup)_only') {$message} elseif ($message) {'[unexpected diagnostic withheld]'} else {'[operation unexpectedly succeeded]'}
+        throw "Expected diagnostic category $Expected; got $safe"
+    }
 }
 foreach ($series in @('5.7','8.0','MariaDB')) {
     $flags=@(Get-MySqlDumpArguments 'option file.cnf' $series 'pd_fixture' 'dump file.sql')
