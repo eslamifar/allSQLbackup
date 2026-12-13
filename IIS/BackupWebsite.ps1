@@ -1,4 +1,4 @@
-﻿# PD Website Backup V4.9 - Windows PowerShell 5.1 (64-bit)
+﻿# PD Website Backup V4.10 - Windows PowerShell 5.1 (64-bit)
 # Usage: .\BackupWebsite.ps1 'site1,site2/subfolder' 'D:\backup'
 # No arguments: prompt for target sites, destination and backup mode.
 # Run as Administrator or SYSTEM. No scheduled tasks are created by this file.
@@ -20,7 +20,8 @@ param(
     [switch]$Discover, [switch]$WhatIf, [switch]$FilesOnly,
     [switch]$DatabaseOnly, [switch]$IISOnly, [Alias('Status')][switch]$ShowStatus,
     [switch]$TestSqlConnection, [switch]$LocalSqlWindowsAuth,
-    [string[]]$ExcludeLocalSqlDatabase = @()
+    [string[]]$ExcludeLocalSqlDatabase = @(),
+    [switch]$CheckUpdate, [switch]$UpdateOnly, [switch]$Update, [switch]$Rollback
 )
 $ErrorActionPreference = 'Stop'
 $BackupMode = 'Full'
@@ -1243,7 +1244,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
             $cmsCoverage=Get-CmsFileCoverageNote $Plan.Platform
             if ($cmsCoverage) { $coverage+=' '+$cmsCoverage }
         }
-        $manifest=[ordered]@{Version='4.9';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
+        $manifest=[ordered]@{Version='4.10';Mode=$BackupMode;Status=$resultStatus;Timestamp=$stamp;BackupDate=(Get-Date).ToString('o');Site=$Resolved.Site;ApplicationPath=$Resolved.SubPath;Platform=$Plan.Platform;Coverage=$coverage;Compression='RAR5 Best';RecoveryPercent=$RecoveryPercent;ArchiveTest='PASS';Archives=@($archives.ToArray());Log=$log}
         if ($reason) {
             $manifest['Reason']=$reason
             $manifest['Retention']='SKIPPED_PARTIAL'
@@ -1259,7 +1260,7 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
         if (-not $committed) {foreach ($f in $created) {Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue}}
         $failure=$_.Exception.Message
         if ($logReady) {try {Log ('BACKUP FAILED: '+$failure)} catch {}}
-        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.9';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
+        if ($statusSafe) {try {Write-StatusFile $statusFile (@{Version='4.10';Mode=$BackupMode;Status='FAILED';Timestamp=$stamp;Log=$log;Error=$failure}|ConvertTo-Json)} catch {}}
         throw
     } finally {if ($stageCreated -and $stage -and (Test-Path -LiteralPath $stage)) {Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue};if ($locked) {$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
@@ -1298,7 +1299,7 @@ function Write-CentralReport($Summary,[int]$Failures) {
     $name='run-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.json'
     $report=Join-Path $reports $name
     $partialCount=@($Summary | Where-Object {$_.Status -eq 'PARTIAL'}).Count
-    [IO.File]::WriteAllText($report,(@{Version='4.9';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
+    [IO.File]::WriteAllText($report,(@{Version='4.10';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
     Write-Host "Central report: $report"
 }
 function Show-CentralStatus {
@@ -1341,14 +1342,113 @@ function Show-CentralStatus {
     }
     $latest.Values | Sort-Object Site,Mode | Format-Table -AutoSize -Wrap
 }
+# Explicit maintenance only: ordinary/scheduled backups never download code.
+# Trust boundary: public HTTPS raw main; syntax and hash checks are not signatures.
+function Invoke-ScriptMaintenance([string]$Path,[string]$Action) {
+    $Path=[IO.Path]::GetFullPath($Path)
+    Assert-NoReparsePath $Path
+    if ($Path -notmatch '^[A-Za-z]:\\' -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'Updater requires an existing local script.' }
+    $parent=Split-Path $Path -Parent
+    $store=Join-Path $parent '.PDWebsiteBackup-Updates'
+    $mutex=New-Object Threading.Mutex($false,'Global\PDWebsiteBackup-ScriptMaintenance')
+    $locked=$false; $temp=$null; $oldProtocol=[Net.ServicePointManager]::SecurityProtocol
+    try {
+        try {$locked=$mutex.WaitOne(0)} catch [Threading.AbandonedMutexException] {$locked=$true}
+        if (-not $locked) {throw 'Another script maintenance operation is running.'}
+        Initialize-PrivateDirectory $store
+        $previous=Join-Path $store ((Split-Path $Path -Leaf)+'.previous.ps1')
+        Assert-NoReparsePath $previous
+        $temp=Join-Path $store ([guid]::NewGuid().ToString('N')+'.ps1')
+        if ($Action -eq 'Rollback') {
+            if (-not (Test-Path -LiteralPath $previous -PathType Leaf)) {throw 'No previous version available.'}
+            Copy-Item -LiteralPath $previous -Destination $temp
+        } else {
+            [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+            $url='https://raw.githubusercontent.com/eslamifar/allSQLbackup/main/IIS/BackupWebsite.ps1'
+            Invoke-WebRequest -Uri $url -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 120 -OutFile $temp
+        }
+        $length=(Get-Item -LiteralPath $temp).Length
+        if ($length -lt 1024 -or $length -gt 5MB) {throw 'Unexpected script size.'}
+        $header=Get-Content -LiteralPath $temp -TotalCount 1
+        if ($header -notmatch '^# PD Website Backup V\d+(?:\.\d+)+\b') {throw 'Unexpected version header.'}
+        $tokens=$null; $errors=$null
+        $ast=[System.Management.Automation.Language.Parser]::ParseFile($temp,[ref]$tokens,[ref]$errors)
+        if (@($errors).Count) {throw 'Candidate PowerShell syntax validation failed.'}
+        if (-not $ast.ParamBlock) {throw 'Candidate parameter block missing.'}
+        $candidateParameters=@($ast.ParamBlock.Parameters | ForEach-Object {$_.Name.VariablePath.UserPath})
+        foreach ($required in @('Sites','BackupBase','Discover','WhatIf','DatabaseOnly','FilesOnly','IISOnly','ShowStatus')) {
+            if ($required -notin $candidateParameters) {throw "Candidate missing required parameter: $required"}
+        }
+        $currentHash=(Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
+        $newHash=(Get-FileHash -LiteralPath $temp -Algorithm SHA256).Hash
+        Write-Host "Candidate: $header"
+        Write-Host "Current SHA256: $currentHash"
+        Write-Host "Candidate SHA256: $newHash"
+        if ($currentHash -eq $newHash) {Write-Host 'Already up to date.';return}
+        if ($Action -eq 'CheckUpdate') {Write-Host 'Different version available; no script replaced.';return}
+        if ($Action -ne 'Rollback') {
+            $currentHeader=Get-Content -LiteralPath $Path -TotalCount 1
+            if ($currentHeader -match 'V(\d+(?:\.\d+)+)') {
+                $currentVersion=[version]$Matches[1]
+                if ($header -match 'V(\d+(?:\.\d+)+)' -and [version]$Matches[1] -lt $currentVersion) {throw 'Refusing automatic version downgrade; use explicit Rollback.'}
+            }
+        }
+        # The destination keeps its ACL on NTFS. Keep a distinct rollback archive.
+        $saved=Join-Path $store ((Split-Path $Path -Leaf)+'.'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'.'+[guid]::NewGuid().ToString('N')+'.ps1')
+        [IO.File]::Replace($temp,$Path,$saved)
+        try {
+            if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $newHash) {throw 'Installed script hash mismatch.'}
+            if ((Get-FileHash -LiteralPath $saved -Algorithm SHA256).Hash -ne $currentHash) {throw 'Previous script hash mismatch.'}
+            if ($Action -ne 'Rollback') {
+                $previousTemp=Join-Path $store ([guid]::NewGuid().ToString('N')+'.ps1')
+                try {
+                    Copy-Item -LiteralPath $saved -Destination $previousTemp
+                    if (Test-Path -LiteralPath $previous) {[IO.File]::Replace($previousTemp,$previous,$null)}
+                    else {[IO.File]::Move($previousTemp,$previous)}
+                } finally {if (Test-Path -LiteralPath $previousTemp) {Remove-Item -LiteralPath $previousTemp -Force}}
+            }
+        } catch {
+            if (Test-Path -LiteralPath $saved -PathType Leaf) {
+                $restore=Join-Path $store ([guid]::NewGuid().ToString('N')+'.ps1')
+                Copy-Item -LiteralPath $saved -Destination $restore
+                [IO.File]::Replace($restore,$Path,$null)
+            }
+            throw
+        }
+        Write-Host "Script replaced. Previous copy: $saved"
+    } finally {
+        [Net.ServicePointManager]::SecurityProtocol=$oldProtocol
+        if ($temp -and (Test-Path -LiteralPath $temp)) {Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue}
+        if ($locked) {$mutex.ReleaseMutex()}
+        $mutex.Dispose()
+    }
+}
+
 # Main
 try {
     if (-not [Environment]::Is64BitProcess) {throw 'Use 64-bit Windows PowerShell.'}
     $identity=[Security.Principal.WindowsIdentity]::GetCurrent()
     $principal=New-Object Security.Principal.WindowsPrincipal($identity)
     if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run as Administrator or SYSTEM.'}
+    $maintenance=@(@($CheckUpdate,$UpdateOnly,$Update,$Rollback) | Where-Object {$_})
+    if ($maintenance.Count -gt 1) {throw 'Choose only one maintenance switch.'}
+    if ($maintenance.Count) {
+        $forward=@{}
+        foreach ($k in $PSBoundParameters.Keys) {
+            if ($k -notin @('CheckUpdate','UpdateOnly','Update','Rollback')) {$forward[$k]=$PSBoundParameters[$k]}
+        }
+        if (-not $Update -and $forward.Count) {throw 'Use maintenance-only switches without backup arguments.'}
+        $action=if ($CheckUpdate) {'CheckUpdate'} elseif ($UpdateOnly) {'UpdateOnly'} elseif ($Rollback) {'Rollback'} else {'Update'}
+        Invoke-ScriptMaintenance $PSCommandPath $action
+        if ($Update) {
+            # Do not forward the maintenance switch; no recursive update.
+            & $PSCommandPath @forward
+            exit $LASTEXITCODE
+        }
+        exit 0
+    }
     if ($InteractiveRun) {
-        Write-Host "`n===== PD WEBSITE BACKUP V4.9 =====" -ForegroundColor Cyan
+        Write-Host "`n===== PD WEBSITE BACKUP V4.10 =====" -ForegroundColor Cyan
         Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
         $promptManager=New-Object Microsoft.Web.Administration.ServerManager
         try {
