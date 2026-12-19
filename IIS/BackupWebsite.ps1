@@ -1063,7 +1063,7 @@ function Set-StoredBackupIdentities($Plan,[string]$Directory,[hashtable]$Baselin
                 if (-not $credential) {throw 'Credential enrollment cancelled; no application-login fallback.'}
                 $pending=$true
             } else {throw 'No enrolled credential for the database endpoint; use explicit interactive enrollment.'}
-            $entry=[pscustomobject]@{Record=$record;Credential=$credential;Pending=$pending}
+            $entry=[pscustomobject]@{Record=$record;Credential=$credential;Pending=$pending;SaveFailed=$false}
             $script:BackupCredentialSession[$target]=$entry
         }
         $credential=$entry.Credential
@@ -1508,16 +1508,41 @@ function Get-IISDiscoveryTargets($Manager) {
     }
     return @($found.ToArray() | Sort-Object -Unique)
 }
-function Write-CentralReport($Summary,[int]$Failures) {
+function Write-CentralReport($Summary,[int]$Failures,[int]$EnrollmentFailures) {
     $root=Join-Path $env:ProgramData 'PDWebsiteBackup'
     Initialize-PrivateDirectory $root
     $reports=Join-Path $root 'Reports';Initialize-PrivateDirectory $reports
     $name='run-'+(Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8)+'.json'
     $report=Join-Path $reports $name
     $partialCount=@($Summary | Where-Object {$_.Status -eq 'PARTIAL'}).Count
-    [IO.File]::WriteAllText($report,(@{Version='4.10';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
+    [IO.File]::WriteAllText($report,(@{Version='4.10';Mode=$BackupMode;Partial=$partialCount;Date=(Get-Date).ToString('o');BackupBase=$BackupBase;Failures=$Failures;EnrollmentFailures=$EnrollmentFailures;Sites=@($Summary)} | ConvertTo-Json -Depth 8),$Utf8)
     Write-Host "Central report: $report"
 }
+function Invoke-SiteBackupWithEnrollment($Resolved,$Plan,[string]$Destination,[string]$Mode,[bool]$UseStore) {
+    Invoke-SiteBackup $Resolved $Plan $Destination
+    $backupStatus=Get-SiteResultStatus $Mode $Plan
+    $saved=0;$failed=0
+    $status='NOT_REQUESTED'
+    if ($UseStore) {
+        $seen=New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+        foreach ($db in $Plan.Databases) {
+            $entry=$db.BackupVaultEntry
+            if (-not $entry -or -not $entry.Pending -or -not $seen.Add($entry.Record.Path)) {continue}
+            if ($entry.SaveFailed) {$failed++;continue}
+            try {
+                Save-CredentialRecord $entry.Record $entry.Credential
+                $entry.Pending=$false
+                $saved++
+            } catch {
+                $entry.SaveFailed=$true
+                $failed++
+            }
+        }
+        $status=if ($failed -and $saved) {'PARTIAL'} elseif ($failed) {'FAILED'} elseif ($saved) {'SAVED'} else {'NOT_NEEDED'}
+    }
+    return [pscustomobject]@{BackupStatus=$backupStatus;CredentialEnrollmentStatus=$status;CredentialsSaved=$saved;CredentialsFailed=$failed}
+}
+
 function Show-CentralStatus {
     $reports=Join-Path $env:ProgramData 'PDWebsiteBackup\Reports'
     if (-not (Test-Path -LiteralPath $reports -PathType Container)) {Write-Host 'No V4 backup reports yet. Discovery and WhatIf do not create reports; legacy V2 reports are separate.';return}
@@ -1552,7 +1577,7 @@ function Show-CentralStatus {
                     } catch {$health='STATUS UNAVAILABLE'}
                     if ($health -eq 'SUCCESS' -and $mode -eq 'Full' -and $age -gt 30) {$health='STALE'}
                 }
-                $latest[$reportKey]=[pscustomobject]@{Site=$r.Site;Mode=$mode;Status=$health;LastReport=$report.Date;AgeHours=$age;Destination=$r.Destination;Reason=$r.Reason}
+                $latest[$reportKey]=[pscustomobject]@{Site=$r.Site;Mode=$mode;Status=$health;LastReport=$report.Date;AgeHours=$age;Destination=$r.Destination;Reason=$r.Reason;CredentialEnrollmentStatus=$r.CredentialEnrollmentStatus}
             }
         }
     }
@@ -1669,7 +1694,7 @@ try {
     Add-Type -AssemblyName System.Data
     Add-Type -Path (Join-Path $env:windir 'System32\inetsrv\Microsoft.Web.Administration.dll')
     $manager=New-Object Microsoft.Web.Administration.ServerManager
-    $failed=0;$summary=@();$script:DatabaseCache=New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
+    $failed=0;$enrollmentFailed=0;$summary=@();$script:DatabaseCache=New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
     try {
         $targets=@($Sites | ForEach-Object {$_ -split ','} | ForEach-Object {$_.Trim()} | Where-Object {$_} | Select-Object -Unique)
         if ($targets -contains '*' -or ($Discover -and -not $targets.Count)) {
@@ -1696,7 +1721,7 @@ try {
             else {Assert-ProtectedDirectory $BackupCredentialDirectory}
         }
         foreach ($target in $targets) {
-            $r=$null;$dest='';$plan=$null;$names=''
+            $r=$null;$dest='';$plan=$null;$names='';$outcome=$null
             try {
                 $r=Resolve-IISWebsite $target $manager
                 if ($TestSqlConnection) {
@@ -1748,23 +1773,34 @@ try {
                 $reason=Get-DatabaseCoverageWarning $plan
                 if ($reason) { Write-Warning $reason }
                 if (-not ($Discover -or $WhatIf -or $TestSqlConnection)) {
-                    Invoke-SiteBackup $r $plan $dest
-                    if ($UseBackupCredentialStore) {
-                        foreach ($db in $plan.Databases) {
-                            $entry=$db.BackupVaultEntry
-                            if ($entry -and $entry.Pending) {
-                                try {Save-CredentialRecord $entry.Record $entry.Credential; $entry.Pending=$false}
-                                catch {throw 'Backup ran but credential enrollment failed; inspect the published backup separately. No existing credential was changed.'}
-                            }
-                        }
+                    $outcome=Invoke-SiteBackupWithEnrollment $r $plan $dest $BackupMode ([bool]$UseBackupCredentialStore)
+                    if ($outcome.CredentialsFailed) {
+                        $enrollmentFailed++
+                        Write-Warning "${target}: Backup published; credential enrollment failed for one or more endpoints. Keep the published backup; diagnose enrollment separately. No existing credential was replaced."
                     }
                 }
-                $resultStatus=Get-SiteResultStatus $BackupMode $plan -PlanOnly:($Discover -or $WhatIf -or $TestSqlConnection)
-                $summary+=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=$plan.Platform;Databases=$names;Status=$resultStatus;Destination=$dest;Reason=$reason}
-            } catch {$failed++;Write-Warning "$target : $($_.Exception.Message)";$summary+=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=if ($plan) {$plan.Platform} else {'Unresolved'};Databases=if ($plan) {$names} else {''};Status=if ($Discover -or $WhatIf -or $TestSqlConnection) {'UNRESOLVED'} else {'FAILED'};Destination=$dest;Reason=$_.Exception.Message}}
+                $resultStatus=if ($outcome) {$outcome.BackupStatus} else {Get-SiteResultStatus $BackupMode $plan -PlanOnly}
+                $row=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=$plan.Platform;Databases=$names;Status=$resultStatus;Destination=$dest;Reason=$reason}
+                if ($UseBackupCredentialStore) {
+                    $row | Add-Member NoteProperty CredentialEnrollmentStatus $outcome.CredentialEnrollmentStatus
+                    $row | Add-Member NoteProperty CredentialsSaved $outcome.CredentialsSaved
+                    $row | Add-Member NoteProperty CredentialsFailed $outcome.CredentialsFailed
+                }
+                $summary+=$row
+            } catch {
+                $failed++
+                Write-Warning "$target : $($_.Exception.Message)"
+                $row=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=if ($plan) {$plan.Platform} else {'Unresolved'};Databases=if ($plan) {$names} else {''};Status=if ($Discover -or $WhatIf -or $TestSqlConnection) {'UNRESOLVED'} else {'FAILED'};Destination=$dest;Reason=$_.Exception.Message}
+                if ($UseBackupCredentialStore) {
+                    $row | Add-Member NoteProperty CredentialEnrollmentStatus 'NOT_ATTEMPTED'
+                    $row | Add-Member NoteProperty CredentialsSaved 0
+                    $row | Add-Member NoteProperty CredentialsFailed 0
+                }
+                $summary+=$row
+            }
         }
     } finally {$manager.Dispose()}
     $summary | Format-Table -AutoSize -Wrap
-    if (-not ($Discover -or $WhatIf -or $TestSqlConnection)) {try {Write-CentralReport $summary $failed} catch {Write-Warning 'Central report write failed; review ProgramData permissions.';$failed++}}
-    if ($failed) {exit 1};exit 0
+    if (-not ($Discover -or $WhatIf -or $TestSqlConnection)) {try {Write-CentralReport $summary $failed $enrollmentFailed} catch {Write-Warning 'Central report write failed; review ProgramData permissions.';$failed++}}
+    if ($failed -or $enrollmentFailed) {exit 1};exit 0
 } catch {Write-Warning $_.Exception.Message;exit 1}
