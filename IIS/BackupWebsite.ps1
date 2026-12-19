@@ -1617,8 +1617,12 @@ try {
         }
         $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($BackupCredentialDirectory))
         if ($disk.DriveType -ne 'Fixed' -or $disk.DriveFormat -ne 'NTFS') {throw 'Credential store requires a fixed local NTFS volume.'}
-        if ($EnrollBackupCredential) {Initialize-PrivateDirectory $BackupCredentialDirectory}
-        else {Assert-ProtectedDirectory $BackupCredentialDirectory}
+        Assert-NoReparsePath $BackupCredentialDirectory
+        $candidate=[IO.DirectoryInfo]::new($BackupCredentialDirectory)
+        while ($candidate) {
+            if (Test-Path -LiteralPath (Join-Path $candidate.FullName '.git')) {throw 'Credential storage inside a Git checkout is not supported.'}
+            $candidate=$candidate.Parent
+        }
         Add-Type -AssemblyName System.Security
         $script:BackupCredentialSession=@{}
     } elseif ($EnrollBackupCredential -or $PSBoundParameters.ContainsKey('BackupCredentialDirectory') -or $BackupMySqlObjectCounts) {
@@ -1672,6 +1676,25 @@ try {
             $targets=@(Get-IISDiscoveryTargets $manager)
         }
         if (-not $targets.Count) {throw 'Specify site names or -Discover.'}
+        if ($UseBackupCredentialStore) {
+            $vault=$BackupCredentialDirectory.TrimEnd('\')+'\'
+            $blockedRoots=@($BackupBase)+@(foreach ($site in $manager.Sites) {
+                foreach ($app in $site.Applications) {
+                    foreach ($mapping in $app.VirtualDirectories) {
+                        [Environment]::ExpandEnvironmentVariables($mapping.PhysicalPath)
+                    }
+                }
+            })
+            foreach ($path in $blockedRoots) {
+                if (-not [IO.Path]::IsPathRooted($path) -or $path -match '%[^%]+%') {throw 'Cannot validate a mapped IIS root for credential storage.'}
+                $blocked=[IO.Path]::GetFullPath($path).TrimEnd('\')+'\'
+                if ($vault.StartsWith($blocked,[StringComparison]::OrdinalIgnoreCase) -or $blocked.StartsWith($vault,[StringComparison]::OrdinalIgnoreCase)) {
+                    throw 'Credential storage must not overlap any IIS root or the backup destination.'
+                }
+            }
+            if ($EnrollBackupCredential) {Initialize-PrivateDirectory $BackupCredentialDirectory}
+            else {Assert-ProtectedDirectory $BackupCredentialDirectory}
+        }
         foreach ($target in $targets) {
             $r=$null;$dest='';$plan=$null;$names=''
             try {
