@@ -56,6 +56,7 @@ $Utf8=New-Object System.Text.UTF8Encoding($false)
 $MinFreeSpaceGB=0
 $dir=$env:PD_MYSQL_FIXTURE_DIR
 $db=$plan.Databases[0]
+$expected.Routines=2
 $db.User='pd_app';$db.Password='fixture_app_only'
 Assert-Rejected { New-MySqlDump $db $dir (Join-Path $dir 'must-not-write.sql') } 'non-InnoDB'
 $db.BackupWritersQuiesced=$true
@@ -65,6 +66,11 @@ if (Test-Path -LiteralPath (Join-Path $dir 'must-not-write.sql')) {throw 'Reject
 # Confirm that the old native option profile fails when the app identity lacks LOCK TABLES.
 $db.BackupExpectedObjects=$null
 Assert-Rejected {New-MySqlDump $db $dir (Join-Path $dir 'restricted.sql')} 'LOCK TABLES'
+$db.User='pd_no_body';$db.Password='fixture_no_body_only'
+Assert-Rejected {New-MySqlDump $db $dir (Join-Path $dir 'no-body.partial.sql')} 'Routine definitions'
+$db.BackupExpectedObjects=$expected
+Assert-Rejected {New-MySqlDump $db $dir (Join-Path $dir 'must-not-write.sql')} 'Routines count differs'
+if (Test-Path -LiteralPath (Join-Path $dir 'must-not-write.sql')) {throw 'Routine gate published a dump.'}
 $db.User='pd_backup';$db.Password='fixture_backup_only'
 $db.BackupExpectedObjects=$expected
 $env:MYSQL_PWD='fixture-environment-only'
