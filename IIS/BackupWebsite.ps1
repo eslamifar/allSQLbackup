@@ -1,4 +1,4 @@
-﻿# PD Website Backup V4.10 - Windows PowerShell 5.1 (64-bit)
+﻿# PD Website Backup V4.11-preview - Windows PowerShell 5.1 (64-bit)
 # Usage: .\BackupWebsite.ps1 'site1,site2/subfolder' 'D:\backup'
 # No arguments: prompt for target sites, destination and backup mode.
 # Run as Administrator or SYSTEM. No scheduled tasks are created by this file.
@@ -22,7 +22,10 @@ param(
     [switch]$TestSqlConnection, [switch]$LocalSqlWindowsAuth,
     [string[]]$ExcludeLocalSqlDatabase = @(),
     [pscredential]$MySqlBackupCredential, [hashtable]$MySqlExpectedObjects,
-    [switch]$MySqlWritersQuiesced
+    [switch]$MySqlWritersQuiesced,
+    [switch]$UseBackupCredentialStore, [switch]$EnrollBackupCredential,
+    [string]$BackupCredentialDirectory,
+    [hashtable]$BackupMySqlObjectCounts
 )
 $ErrorActionPreference = 'Stop'
 $BackupMode = 'Full'
@@ -971,6 +974,121 @@ function Set-LocalSqlWindowsAuth($Plan,[string]$ComputerName) {
     }
 }
 
+
+function Get-CredentialTarget($Db) {
+    if ($Db.Engine -eq 'MySQL') {
+        if ($Db.Host -notin @('localhost','127.0.0.1') -or $Db.Port -lt 1 -or $Db.Port -gt 65535) {throw 'Credential store supports local MySQL TCP endpoints only.'}
+        return "mysql|127.0.0.1|$($Db.Port)"
+    }
+    if ($Db.Engine -ne 'SQLServer' -or $Db.IntegratedSecurity) {return}
+    $name=[regex]::Escape([string]$env:COMPUTERNAME)
+    if ($Db.Server -match ('^(?:lpc:)?(?:\.|\(local\)|localhost|'+$name+')(?:\\([A-Za-z0-9_]{1,16}))?$')) {
+        $instance=$Matches[1]
+        if ($instance) {return ('sqlserver|lpc:.\'+$instance.ToLowerInvariant())}
+        return 'sqlserver|lpc:.'
+    }
+    if ($Db.Server -match '^(?:tcp:)?(?:127\.0\.0\.1|localhost),([0-9]{1,5})$') {
+        $port=[int]$Matches[1]
+        if ($port -ge 1 -and $port -le 65535) {return "sqlserver|tcp:127.0.0.1,$port"}
+    }
+    throw 'Credential store supports local SQL Server endpoints only.'
+}
+function Get-CredentialRecord([string]$Directory,[string]$Target) {
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try {$bind=$sha.ComputeHash([Text.Encoding]::UTF8.GetBytes("PDWebsiteBackup vault v1|$Target"))}
+    finally {$sha.Dispose()}
+    $name=([BitConverter]::ToString($bind).Replace('-','').ToLowerInvariant())+'.dpapi'
+    [pscustomobject]@{Path=(Join-Path $Directory $name);Entropy=$bind}
+}
+function Assert-CredentialRecordFile([string]$Path) {
+    Assert-NoReparsePath $Path
+    $item=Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or $item.Length -lt 1 -or $item.Length -gt 65536) {throw 'Invalid credential record file.'}
+    $allowed=@([Security.Principal.WindowsIdentity]::GetCurrent().User.Value,'S-1-5-18','S-1-5-32-544')
+    $acl=Get-Acl -LiteralPath $Path
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed) {throw 'Untrusted credential file owner.'}
+    foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $allowed) {throw 'Credential file ACL is broader than allowed.'}
+    }
+}
+function Read-CredentialRecord($Record) {
+    $clear=$null
+    try {
+        Assert-CredentialRecordFile $Record.Path
+        $clear=[Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($Record.Path),$Record.Entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $data=[Text.Encoding]::UTF8.GetString($clear) | ConvertFrom-Json
+        if ($data.Version -ne 1 -or -not $data.User -or -not $data.Password) {throw 'Invalid record.'}
+        return [pscredential]::new([string]$data.User,(ConvertTo-SecureString -String ([string]$data.Password) -AsPlainText -Force))
+    } catch {throw 'Cannot open credential for this endpoint and Windows identity; no application-login fallback.'}
+    finally {if ($clear) {[Array]::Clear($clear,0,$clear.Length)}}
+}
+function Save-CredentialRecord($Record,[pscredential]$Credential) {
+    $clear=$null;$temp=$null
+    try {
+        Assert-ProtectedDirectory (Split-Path -LiteralPath $Record.Path)
+        Assert-NoReparsePath $Record.Path
+        $data=@{Version=1;User=$Credential.UserName;Password=$Credential.GetNetworkCredential().Password}
+        $clear=[Text.Encoding]::UTF8.GetBytes(($data | ConvertTo-Json -Compress));$data=$null
+        $cipher=[Security.Cryptography.ProtectedData]::Protect($clear,$Record.Entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $temp=$Record.Path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+        $fs=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        try {$fs.Write($cipher,0,$cipher.Length);$fs.Flush($true)} finally {$fs.Dispose()}
+        Assert-CredentialRecordFile $temp
+        [IO.File]::Move($temp,$Record.Path)
+    } catch {throw 'Credential enrollment was not saved; existing files were not replaced.'}
+    finally {
+        if ($clear) {[Array]::Clear($clear,0,$clear.Length)}
+        if ($temp -and (Test-Path -LiteralPath $temp -PathType Leaf)) {Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue}
+    }
+}
+function Set-StoredBackupIdentities($Plan,[string]$Directory,[hashtable]$Baselines,[bool]$Enroll,[bool]$WritersQuiesced) {
+    if ($Plan.Issues) {throw 'Stored backup credentials require a plan without unresolved database coverage.'}
+    foreach ($db in $Plan.Databases) {
+        $target=Get-CredentialTarget $db
+        if (-not $target) {continue}
+        if ($db.Engine -eq 'MySQL') {
+            $countKey=$target+'|'+$db.Name
+            $expected=if ($Baselines) {$Baselines[$countKey]}
+            if ($expected -isnot [hashtable] -or $expected.Count -ne 4 -or @(@('Views','Triggers','Routines','Events') | Where-Object {-not $expected.ContainsKey($_) -or [string]$expected[$_] -notmatch '^\d{1,9}$'}).Count) {
+                throw 'Supply DBA-verified Views, Triggers, Routines and Events for each selected MySQL schema.'
+            }
+        }
+        $entry=$script:BackupCredentialSession[$target]
+        if (-not $entry) {
+            $record=Get-CredentialRecord $Directory $target
+            $pending=$false
+            if (Test-Path -LiteralPath $record.Path) {$credential=Read-CredentialRecord $record}
+            elseif ($Enroll) {
+                $credential=Get-Credential -Message "Dedicated backup account for $target. Do not use root or sa."
+                if (-not $credential) {throw 'Credential enrollment cancelled; no application-login fallback.'}
+                $pending=$true
+            } else {throw 'No enrolled credential for the database endpoint; use explicit interactive enrollment.'}
+            $entry=[pscustomobject]@{Record=$record;Credential=$credential;Pending=$pending}
+            $script:BackupCredentialSession[$target]=$entry
+        }
+        $credential=$entry.Credential
+        if ($credential.UserName -notmatch '^[A-Za-z0-9_-]{1,32}$' -or $credential.UserName -in @('root','sa') -or -not $credential.Password.Length) {
+            throw 'Supply a dedicated non-root, non-sa backup account.'
+        }
+        if ($db.Engine -eq 'MySQL') {
+            if ($db.User -ieq $credential.UserName) {throw 'Backup account must be distinct from the CMS account.'}
+            $db.Host='127.0.0.1';$db.User=$credential.UserName;$db.Password=$credential.GetNetworkCredential().Password
+            $db | Add-Member NoteProperty BackupExpectedObjects $expected -Force
+            $db | Add-Member NoteProperty BackupWritersQuiesced $WritersQuiesced -Force
+        } else {
+            $b=[Data.SqlClient.SqlConnectionStringBuilder]::new($db.Connection)
+            if ($b.psbase.UserID -ieq $credential.UserName) {throw 'Backup account must be distinct from the application SQL login.'}
+            if ($b.psbase.FailoverPartner -or $b.psbase.Replication -or $b.psbase.UserInstance) {throw 'SQL failover/user-instance settings are not eligible for the credential-store pilot.'}
+            $b['Data Source']=$target.Substring('sqlserver|'.Length)
+            $null=$b.Remove('User ID');$null=$b.Remove('Password');$b['Pooling']=$false
+            $secret=$credential.Password.Copy();$secret.MakeReadOnly()
+            $db.Connection=$b.psbase.ConnectionString
+            $db | Add-Member NoteProperty StoredSqlCredential ([Data.SqlClient.SqlCredential]::new($credential.UserName,$secret)) -Force
+        }
+        $db | Add-Member NoteProperty BackupVaultEntry $entry -Force
+    }
+}
+
 function Get-SqlConnectionFailure([Exception]$Exception) {
     # Never emit the provider message, login name, or connection string.
     $codes = New-Object 'System.Collections.Generic.List[int]'
@@ -1004,6 +1122,7 @@ function Open-SqlBackupConnection($Db) {
     $cn=New-Object System.Data.SqlClient.SqlConnection
     try {
         $cn.ConnectionString=$Db.Connection
+        if ($Db.StoredSqlCredential) {$cn.Credential=$Db.StoredSqlCredential}
         try { $cn.Open() } catch {
             $mode = if ($Db.IntegratedSecurity) {'Windows authentication'} else {'SQL authentication'}
             $problem = Get-SqlConnectionFailure $_.Exception
@@ -1095,6 +1214,10 @@ function New-SqlServerBackup($Db,[string]$File) {
         $identity=Get-SqlBackupConnectionIdentity $cn $Db
         $instance=$identity.Instance; $version=$identity.Version
         $cmd=$cn.CreateCommand()
+        if ($Db.StoredSqlCredential) {
+            $cmd.CommandText="SELECT IS_SRVROLEMEMBER('sysadmin')"
+            if ($cmd.ExecuteScalar() -ne 0) {throw 'A non-sysadmin SQL backup login is required.'}
+        }
         $serviceName=if ($instance) {'MSSQL$'+$instance} else {'MSSQLSERVER'}
         $service=Get-Service -Name $serviceName -ErrorAction Stop
         if ($service.Status -ne 'Running') {throw 'Local SQL Server service is not running.'}
@@ -1478,7 +1601,30 @@ try {
         $DatabaseOnly=($choice -eq '3')
         $IISOnly=($choice -eq '4')
     }
-    if ($MySqlBackupCredential -or $MySqlExpectedObjects -or $MySqlWritersQuiesced) {
+    if ($UseBackupCredentialStore) {
+        if ($MySqlBackupCredential -or $MySqlExpectedObjects -or $LocalSqlWindowsAuth -or $Discover -or $WhatIf -or $FilesOnly -or $IISOnly -or $ShowStatus -or $TestSqlConnection) {
+            throw 'Credential store requires Full or DatabaseOnly without legacy credentials or plan-only switches.'
+        }
+        if (-not $Sites.Count -or (($Sites -join ',') -match '(?:^|,)\s*\*\s*(?:$|,)')) {throw 'Credential-store pilot requires named sites.'}
+        if ($PSBoundParameters.ContainsKey('BackupCredentialDirectory')) {
+            if ($BackupCredentialDirectory -notmatch '^[A-Za-z]:\\') {throw 'Credential directory must be a local absolute path.'}
+            $BackupCredentialDirectory=[IO.Path]::GetFullPath($BackupCredentialDirectory)
+            $parent=[IO.Directory]::GetParent($BackupCredentialDirectory)
+            if (-not $parent) {throw 'Use a credential subfolder, not the drive root.'}
+            Assert-ProtectedDirectory $parent.FullName
+        } else {
+            $BackupCredentialDirectory=Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'PDWebsiteBackup-Credentials'
+        }
+        $disk=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($BackupCredentialDirectory))
+        if ($disk.DriveType -ne 'Fixed' -or $disk.DriveFormat -ne 'NTFS') {throw 'Credential store requires a fixed local NTFS volume.'}
+        if ($EnrollBackupCredential) {Initialize-PrivateDirectory $BackupCredentialDirectory}
+        else {Assert-ProtectedDirectory $BackupCredentialDirectory}
+        Add-Type -AssemblyName System.Security
+        $script:BackupCredentialSession=@{}
+    } elseif ($EnrollBackupCredential -or $PSBoundParameters.ContainsKey('BackupCredentialDirectory') -or $BackupMySqlObjectCounts) {
+        throw 'Credential enrollment, location and multi-schema counts require -UseBackupCredentialStore.'
+    }
+    if ($MySqlBackupCredential -or $MySqlExpectedObjects -or ($MySqlWritersQuiesced -and -not $UseBackupCredentialStore)) {
         $explicitMySqlSites=@($Sites | ForEach-Object {$_ -split ','} | ForEach-Object {$_.Trim()} | Where-Object {$_})
         if (-not $MySqlBackupCredential -or -not $MySqlExpectedObjects -or $explicitMySqlSites.Count -ne 1 -or
             $explicitMySqlSites[0] -eq '*' -or $Discover -or $WhatIf -or $FilesOnly -or $IISOnly -or
@@ -1553,6 +1699,13 @@ try {
                 Assert-NoReparsePath $dest
                 if ($BackupMode -ne 'IISOnly') {Assert-NoReparseTree $r.Physical}
                 $plan=Get-SiteBackupPlan $r $manager $BackupMode -DiscoveryOnly:$Discover
+                if ($UseBackupCredentialStore) {
+                    $vaultPath=$BackupCredentialDirectory.TrimEnd('\')+'\'
+                    if ($src.StartsWith($vaultPath,[StringComparison]::OrdinalIgnoreCase) -or $vaultPath.StartsWith($src,[StringComparison]::OrdinalIgnoreCase) -or $dst.StartsWith($vaultPath,[StringComparison]::OrdinalIgnoreCase) -or $vaultPath.StartsWith($dst,[StringComparison]::OrdinalIgnoreCase)) {
+                        throw 'Credential store must not overlap a website or its backup destination.'
+                    }
+                    Set-StoredBackupIdentities $plan $BackupCredentialDirectory $BackupMySqlObjectCounts ([bool]$EnrollBackupCredential) ([bool]$MySqlWritersQuiesced)
+                }
                 if ($MySqlBackupCredential) { Set-MySqlBackupIdentity $plan $MySqlBackupCredential $MySqlExpectedObjects ([bool]$MySqlWritersQuiesced) }
                 if ($LocalSqlWindowsAuth) { Set-LocalSqlWindowsAuth $plan $env:COMPUTERNAME }
                 if ($ExcludeLocalSqlDatabase.Count) { Set-ExplicitLocalSqlExclusions $plan $ExcludeLocalSqlDatabase }
@@ -1571,7 +1724,18 @@ try {
                 if ($r.PhpHandlers.Count) {Write-Host "PHP handler candidates (IIS order): $($r.PhpHandlers.Count); first: $($r.PhpHandlers[0])"}
                 $reason=Get-DatabaseCoverageWarning $plan
                 if ($reason) { Write-Warning $reason }
-                if (-not ($Discover -or $WhatIf -or $TestSqlConnection)) { Invoke-SiteBackup $r $plan $dest }
+                if (-not ($Discover -or $WhatIf -or $TestSqlConnection)) {
+                    Invoke-SiteBackup $r $plan $dest
+                    if ($UseBackupCredentialStore) {
+                        foreach ($db in $plan.Databases) {
+                            $entry=$db.BackupVaultEntry
+                            if ($entry -and $entry.Pending) {
+                                try {Save-CredentialRecord $entry.Record $entry.Credential; $entry.Pending=$false}
+                                catch {throw 'Backup ran but credential enrollment failed; inspect the published backup separately. No existing credential was changed.'}
+                            }
+                        }
+                    }
+                }
                 $resultStatus=Get-SiteResultStatus $BackupMode $plan -PlanOnly:($Discover -or $WhatIf -or $TestSqlConnection)
                 $summary+=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=$plan.Platform;Databases=$names;Status=$resultStatus;Destination=$dest;Reason=$reason}
             } catch {$failed++;Write-Warning "$target : $($_.Exception.Message)";$summary+=[pscustomobject]@{Site=$target;Mode=$BackupMode;Platform=if ($plan) {$plan.Platform} else {'Unresolved'};Databases=if ($plan) {$names} else {''};Status=if ($Discover -or $WhatIf -or $TestSqlConnection) {'UNRESOLVED'} else {'FAILED'};Destination=$dest;Reason=$_.Exception.Message}}
