@@ -5,7 +5,7 @@ Add-Type -AssemblyName System.Data
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'BackupWebsite.ps1'),[ref]$tokens,[ref]$errors)
 if ($errors.Count) {throw ($errors | Out-String)}
-$names=@('Assert-NoReparsePath','Protect-NewDirectory','Assert-ProtectedDirectory','Initialize-PrivateDirectory','Get-CredentialTarget','Get-CredentialRecord','Assert-CredentialRecordFile','Read-CredentialRecord','Save-CredentialRecord','Set-StoredBackupIdentities')
+$names=@('Assert-NoReparsePath','Protect-NewDirectory','Assert-ProtectedDirectory','Initialize-PrivateDirectory','Get-CredentialTarget','Get-CredentialRecord','Assert-CredentialRecordFile','Read-CredentialRecord','Save-CredentialRecord','Set-StoredBackupIdentities','Get-ModeStatus','Get-SiteResultStatus','Invoke-SiteBackupWithEnrollment','Write-CentralReport')
 foreach ($n in $names) {
     $def=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $n},$false)
     if (-not $def) {throw "Missing function $n"}
@@ -51,5 +51,42 @@ try {
     Assert-Test ($db.User -eq 'backup_fixture' -and $db.BackupExpectedObjects.Routines -eq 1 -and $db.BackupWritersQuiesced) 'Stored MySQL account did not preserve backup gates.'
     $script:BackupCredentialSession['mysql|127.0.0.1|3307'].Credential=[pscredential]::new('root',$cred.Password)
     Assert-Throws {Set-StoredBackupIdentities ([pscustomobject]@{Databases=@($db)}) $dir $counts $false $true} 'Root login accepted.'
-    Write-Host 'Windows PowerShell 5.1 parser, endpoint and DPAPI tests passed.'
+    # Synthetic publication boundary: the production orchestration is exact; only database/archive I/O is stubbed.
+    $script:publicationCount=0
+    function Invoke-SiteBackup($Resolved,$Plan,[string]$Destination) {
+        if ($Resolved.FailBeforePublish) {throw 'Injected pre-publication backup failure'}
+        $script:publicationCount++
+        [IO.File]::WriteAllText($Destination,'SYNTHETIC PUBLISHED ARTIFACT')
+    }
+    $newRecord=Get-CredentialRecord $dir 'mysql|127.0.0.1|3308'
+    $collision=[pscustomobject]@{Record=$b;Credential=$cred;Pending=$true;SaveFailed=$false}
+    $unsaved=[pscustomobject]@{Record=$newRecord;Credential=$cred;Pending=$true;SaveFailed=$false}
+    $plan=[pscustomobject]@{Issues=@();Databases=@(
+        [pscustomobject]@{BackupVaultEntry=$collision}
+        [pscustomobject]@{BackupVaultEntry=$collision}
+        [pscustomobject]@{BackupVaultEntry=$unsaved}
+    )}
+    $artifact=Join-Path $dir 'published.fixture'
+    $before=(Get-FileHash -LiteralPath $b.Path).Hash
+    Assert-Throws {Invoke-SiteBackupWithEnrollment @{FailBeforePublish=$true} $plan $artifact 'DatabaseOnly' $true} 'Backup failure was swallowed.'
+    Assert-Test (-not (Test-Path -LiteralPath $newRecord.Path) -and -not (Test-Path -LiteralPath $artifact) -and $unsaved.Pending) 'Enrollment ran before publication.'
+    $outcome=Invoke-SiteBackupWithEnrollment @{FailBeforePublish=$false} $plan $artifact 'DatabaseOnly' $true
+    Assert-Test ($outcome.BackupStatus -eq 'DATABASE_ONLY' -and $outcome.CredentialEnrollmentStatus -eq 'PARTIAL') 'Published backup was not separated from enrollment failure.'
+    Assert-Test ($outcome.CredentialsFailed -eq 1 -and $outcome.CredentialsSaved -eq 1 -and $script:publicationCount -eq 1) 'Duplicate endpoint counted, good endpoint skipped, or backup retried.'
+    Assert-Test ((Get-Content -LiteralPath $artifact -Raw) -eq 'SYNTHETIC PUBLISHED ARTIFACT' -and (Get-FileHash -LiteralPath $b.Path).Hash -eq $before) 'Published backup or pre-existing record changed.'
+    Assert-Test ($collision.SaveFailed -and $collision.Pending -and -not $unsaved.Pending -and (Read-CredentialRecord $newRecord).UserName -eq $cred.UserName) 'Unexpected enrollment state after mixed outcome.'
+    $onlyFailed=[pscustomobject]@{Issues=@();Databases=@([pscustomobject]@{BackupVaultEntry=$collision})}
+    $another=Invoke-SiteBackupWithEnrollment @{FailBeforePublish=$false} $onlyFailed (Join-Path $dir 'other-site.fixture') 'DatabaseOnly' $true
+    Assert-Test ($another.BackupStatus -eq 'DATABASE_ONLY' -and $another.CredentialEnrollmentStatus -eq 'FAILED' -and $another.CredentialsFailed -eq 1) 'Pending failure was not visible on the next site.'
+    $programData=$env:ProgramData
+    try {
+        $env:ProgramData=$dir
+        $Utf8=[Text.UTF8Encoding]::new($false)
+        $BackupMode='DatabaseOnly';$BackupBase=$dir
+        $centralRow=[pscustomobject]@{Status=$outcome.BackupStatus;CredentialEnrollmentStatus=$outcome.CredentialEnrollmentStatus}
+        Write-CentralReport @($centralRow) 0 1
+        $report=Get-ChildItem -LiteralPath (Join-Path $dir 'PDWebsiteBackup\Reports') -Filter 'run-*.json' | Get-Content -Raw | ConvertFrom-Json
+        Assert-Test ($report.Failures -eq 0 -and $report.EnrollmentFailures -eq 1 -and $report.Sites[0].Status -eq 'DATABASE_ONLY' -and $report.Sites[0].CredentialEnrollmentStatus -eq 'PARTIAL') 'Central JSON conflated outcomes.'
+    } finally {$env:ProgramData=$programData}
+    Write-Host 'Windows PowerShell 5.1 parser, endpoint, DPAPI and post-publication enrollment tests passed.'
 } finally {if (Test-Path -LiteralPath $dir) {Remove-Item -LiteralPath $dir -Recurse -Force}}
