@@ -63,13 +63,7 @@ pwsh -NoLogo -NoProfile -File "$(dirname "$0")/Test-MySqlBackup.ps1" -Integratio
 } | docker exec -i -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names > "$lab/restore-mode.txt"
 grep -Fxq 'STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE' "$lab/restore-mode.txt"
 legacy_dates=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e "SELECT CONCAT_WS(':',id,published_on) FROM legacy_dates ORDER BY id")
-[[ "$legacy_dates" == 
-got=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e 'SELECT (SELECT SUM(id) FROM tx),(SELECT SUM(id) FROM non_tx),(SELECT SUM(id) FROM mem),(SELECT SUM(id) FROM sample_view),sample_f(),(SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()),(SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE())')
-[[ "$got" == $'7\t11\t13\t7\t17\t1\t1' ]] || { echo 'Disposable restore content differs.' >&2; exit 1; }
-procedure=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e 'CALL sample_p()')
-[[ "$procedure" == '23' ]] || { echo 'Restored procedure result differs.' >&2; exit 1; }
-echo 'PASS: separate MySQL 8.0.41 restore contains all table rows, view, routine, trigger and event.'
-1:0000-00-00\n2:2026-01-02' ]] || { echo 'Legacy date rows were not preserved.' >&2; exit 1; }
+[[ "$legacy_dates" == $'1:0000-00-00\n2:2026-01-02' ]] || { echo 'Legacy date rows were not preserved.' >&2; exit 1; }
 legacy_default=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e "SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='legacy_dates' AND COLUMN_NAME='published_on'")
 [[ "$legacy_default" == '0000-00-00' ]] || { echo 'Legacy zero-date default was not preserved.' >&2; exit 1; }
 echo 'PASS: legacy zero-date rows/default survived restore and session SQL mode was restored.'
