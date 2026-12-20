@@ -12,6 +12,7 @@
 # SQL Server: local service SID receives access only to its temporary DB directory.
 # Standard literal CMS settings and explicit .NET ConnectionStrings are supported.
 # This file never loads or executes PHP/.NET website code.
+# -NoPrune skips automatic deletion of older archives for this run.
 # V4 retention preserves all legacy V2/V3 archives. No IIS/DB configuration changes.
 [CmdletBinding()]
 param(
@@ -23,7 +24,7 @@ param(
     [string[]]$ExcludeLocalSqlDatabase = @(),
     [pscredential]$MySqlBackupCredential, [hashtable]$MySqlExpectedObjects,
     [switch]$MySqlWritersQuiesced,
-    [switch]$UseBackupCredentialStore, [switch]$EnrollBackupCredential,
+    [switch]$UseBackupCredentialStore, [switch]$EnrollBackupCredential, [switch]$NoPrune,
     [string]$BackupCredentialDirectory,
     [hashtable]$BackupMySqlObjectCounts
 )
@@ -1345,6 +1346,11 @@ function Invoke-Retention([string]$Dest,[string]$Mode) {
         }
     }
 }
+function Complete-BackupRetention([string]$Dest,[string]$Status,[bool]$SkipPrune) {
+    if ($Status -eq 'PARTIAL') {return 'SKIPPED_PARTIAL'}
+    if ($SkipPrune) {return 'SKIPPED_NO_PRUNE'}
+    try {Invoke-Retention $Dest $Status;return 'PASS'} catch {return 'WARNING'}
+}
 function Write-StatusFile([string]$Path,[string]$Json) {
     Assert-NoReparsePath $Path
     $temp=Join-Path (Split-Path $Path -Parent) ('status-'+[guid]::NewGuid().ToString('N')+'.tmp')
@@ -1465,11 +1471,15 @@ function Invoke-SiteBackup($Resolved,$Plan,[string]$Dest) {
             $manifest['Reason']=$reason
             $manifest['Retention']='SKIPPED_PARTIAL'
         }
+        if ($NoPrune -and $resultStatus -ne 'PARTIAL') {$manifest['Retention']='SKIPPED_NO_PRUNE'}
         $mf=Join-Path (Join-Path $Dest 'Manifests') "v4-$stamp.json";if (Test-Path -LiteralPath $mf) {throw 'Manifest collision.'};$created.Add($mf)
         [IO.File]::WriteAllText($mf,($manifest | ConvertTo-Json -Depth 8),$Utf8);$committed=$true
         foreach ($key in $cachePending.Keys) {$script:DatabaseCache[$key]=$cachePending[$key]}
         if ($resultStatus -eq 'PARTIAL') { Log $reason }
-        else { try {Invoke-Retention $Dest $resultStatus;$manifest['Retention']='PASS'} catch {$manifest['Retention']='WARNING';Log 'Retention suspended or failed; backup preserved.'} }
+        else {
+            $manifest['Retention']=Complete-BackupRetention $Dest $resultStatus ([bool]$NoPrune)
+            if ($manifest['Retention'] -eq 'WARNING') {Log 'Retention suspended or failed; backup preserved.'}
+        }
         Write-StatusFile $statusFile ($manifest | ConvertTo-Json -Depth 8)
         Log "BACKUP $resultStatus"
     } catch {
