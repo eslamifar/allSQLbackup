@@ -19,6 +19,13 @@ done
 docker exec -i -e MYSQL_PWD=fixture_admin_only "$source_db" mysql -h127.0.0.1 -uroot <<'SQL'
 CREATE DATABASE pd_fixture;
 USE pd_fixture;
+-- Reproduce the reported legacy Joomla zero-date data without changing global SQL mode.
+SET @old_fixture_sql_mode=@@SESSION.sql_mode;
+SET SESSION sql_mode='';
+CREATE TABLE legacy_dates (id INT NOT NULL PRIMARY KEY, published_on DATE NOT NULL DEFAULT '0000-00-00') ENGINE=InnoDB;
+INSERT INTO legacy_dates (id) VALUES (1);
+INSERT INTO legacy_dates VALUES (2,'2026-01-02');
+SET SESSION sql_mode=@old_fixture_sql_mode;
 CREATE TABLE tx (id INT NOT NULL PRIMARY KEY) ENGINE=InnoDB;
 CREATE TABLE non_tx (id INT NOT NULL PRIMARY KEY) ENGINE=MyISAM;
 CREATE TABLE mem (id INT NOT NULL PRIMARY KEY) ENGINE=MEMORY;
@@ -47,7 +54,25 @@ export PD_MYSQL_FIXTURE_DUMP="$lab/mysqldump"
 unreadable=$(docker exec -e MYSQL_PWD=fixture_no_body_only "$source_db" mysql -h127.0.0.1 -upd_no_body --batch --skip-column-names -e "SELECT COUNT(*) - COUNT(ROUTINE_DEFINITION) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='pd_fixture' AND ROUTINE_NAME='sample_p'")
 [[ "$unreadable" == '1' ]] || { echo 'Fixture routine is not visible-but-unreadable.' >&2; exit 1; }
 pwsh -NoLogo -NoProfile -File "$(dirname "$0")/Test-MySqlBackup.ps1" -Integration
-docker exec -i -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot < "$lab/verified.sql"
+# Keep zero-date validation enabled on the restore session. Only the dump may
+# change its own session mode; the operator must not weaken server settings.
+{
+  printf "SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE';\n"
+  cat "$lab/verified.sql"
+  printf "\nSELECT @@SESSION.sql_mode;\n"
+} | docker exec -i -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names > "$lab/restore-mode.txt"
+grep -Fxq 'STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE' "$lab/restore-mode.txt"
+legacy_dates=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e "SELECT CONCAT_WS(':',id,published_on) FROM legacy_dates ORDER BY id")
+[[ "$legacy_dates" == 
+got=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e 'SELECT (SELECT SUM(id) FROM tx),(SELECT SUM(id) FROM non_tx),(SELECT SUM(id) FROM mem),(SELECT SUM(id) FROM sample_view),sample_f(),(SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()),(SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE())')
+[[ "$got" == $'7\t11\t13\t7\t17\t1\t1' ]] || { echo 'Disposable restore content differs.' >&2; exit 1; }
+procedure=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e 'CALL sample_p()')
+[[ "$procedure" == '23' ]] || { echo 'Restored procedure result differs.' >&2; exit 1; }
+echo 'PASS: separate MySQL 8.0.41 restore contains all table rows, view, routine, trigger and event.'
+1:0000-00-00\n2:2026-01-02' ]] || { echo 'Legacy date rows were not preserved.' >&2; exit 1; }
+legacy_default=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e "SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='legacy_dates' AND COLUMN_NAME='published_on'")
+[[ "$legacy_default" == '0000-00-00' ]] || { echo 'Legacy zero-date default was not preserved.' >&2; exit 1; }
+echo 'PASS: legacy zero-date rows/default survived restore and session SQL mode was restored.'
 got=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e 'SELECT (SELECT SUM(id) FROM tx),(SELECT SUM(id) FROM non_tx),(SELECT SUM(id) FROM mem),(SELECT SUM(id) FROM sample_view),sample_f(),(SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE()),(SELECT COUNT(*) FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE())')
 [[ "$got" == $'7\t11\t13\t7\t17\t1\t1' ]] || { echo 'Disposable restore content differs.' >&2; exit 1; }
 procedure=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e 'CALL sample_p()')
