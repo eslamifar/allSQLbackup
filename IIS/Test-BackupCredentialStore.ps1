@@ -5,7 +5,10 @@ Add-Type -AssemblyName System.Data
 $tokens=$null;$errors=$null
 $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'BackupWebsite.ps1'),[ref]$tokens,[ref]$errors)
 if ($errors.Count) {throw ($errors | Out-String)}
-$names=@('Assert-NoReparsePath','Protect-NewDirectory','Assert-ProtectedDirectory','Initialize-PrivateDirectory','Get-CredentialTarget','Get-CredentialRecord','Assert-CredentialRecordFile','Read-CredentialRecord','Save-CredentialRecord','Set-StoredBackupIdentities','Get-ModeStatus','Get-SiteResultStatus','Invoke-SiteBackupWithEnrollment','Write-CentralReport')
+$siteDef=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-SiteBackup'},$false)
+$gate=$siteDef.Find({param($node) $node -is [System.Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Complete-BackupRetention'},$true)
+if (-not $gate -or $gate.Extent.Text -ne 'Complete-BackupRetention $Dest $resultStatus ([bool]$NoPrune)' -or $siteDef.Extent.Text.IndexOf('$committed=$true') -gt $siteDef.Extent.Text.IndexOf($gate.Extent.Text)) {throw 'Production publication is not wired to the NoPrune gate.'}
+$names=@('Assert-NoReparsePath','Protect-NewDirectory','Assert-ProtectedDirectory','Initialize-PrivateDirectory','Get-CredentialTarget','Get-CredentialRecord','Assert-CredentialRecordFile','Read-CredentialRecord','Save-CredentialRecord','Set-StoredBackupIdentities','Get-ModeStatus','Get-SiteResultStatus','Invoke-Retention','Complete-BackupRetention','Invoke-SiteBackupWithEnrollment','Write-CentralReport')
 foreach ($n in $names) {
     $def=$ast.Find({param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $n},$false)
     if (-not $def) {throw "Missing function $n"}
@@ -52,11 +55,29 @@ try {
     $script:BackupCredentialSession['mysql|127.0.0.1|3307'].Credential=[pscredential]::new('root',$cred.Password)
     Assert-Throws {Set-StoredBackupIdentities ([pscustomobject]@{Databases=@($db)}) $dir $counts $false $true} 'Root login accepted.'
     # Synthetic publication boundary: the production orchestration is exact; only database/archive I/O is stubbed.
+    $retentionRoot=Join-Path $dir 'retention'
+    $dbDir=Join-Path $retentionRoot 'Database';$manifestDir=Join-Path $retentionRoot 'Manifests'
+    $null=New-Item -ItemType Directory -Path $dbDir,$manifestDir -Force
+    function Add-RetentionFixture([string]$Stamp) {
+        $file=Join-Path $dbDir "site-$Stamp.rar"
+        $mf=Join-Path $manifestDir "v4-$Stamp.json"
+        [IO.File]::WriteAllText($file,"synthetic archive $Stamp")
+        [IO.File]::WriteAllText("$file.sha256",(Get-FileHash -LiteralPath $file).Hash)
+        [IO.File]::WriteAllText($mf,(@{Status='DATABASE_ONLY';Mode='DatabaseOnly';Timestamp=$Stamp;Archives=@(@{Folder='Database';Name=(Split-Path $file -Leaf)})}|ConvertTo-Json -Depth 4))
+        @($file,"$file.sha256",$mf)
+    }
+    $prior=@(Add-RetentionFixture '20250101-010000-000')
+    $priorHashes=@($prior | Get-FileHash | ForEach-Object Hash)
+    $DailyRetention=1;$WeeklyRetention=1;$MonthlyRetention=1
     $script:publicationCount=0
     function Invoke-SiteBackup($Resolved,$Plan,[string]$Destination) {
         if ($Resolved.FailBeforePublish) {throw 'Injected pre-publication backup failure'}
         $script:publicationCount++
         [IO.File]::WriteAllText($Destination,'SYNTHETIC PUBLISHED ARTIFACT')
+        if ($script:publicationCount -eq 1) {
+            $null=Add-RetentionFixture '20260202-020000-000'
+            $script:retentionOutcome=Complete-BackupRetention $retentionRoot 'DATABASE_ONLY' $true
+        }
     }
     $newRecord=Get-CredentialRecord $dir 'mysql|127.0.0.1|3308'
     $collision=[pscustomobject]@{Record=$b;Credential=$cred;Pending=$true;SaveFailed=$false}
@@ -78,6 +99,11 @@ try {
     $onlyFailed=[pscustomobject]@{Issues=@();Databases=@([pscustomobject]@{BackupVaultEntry=$collision})}
     $another=Invoke-SiteBackupWithEnrollment @{FailBeforePublish=$false} $onlyFailed (Join-Path $dir 'other-site.fixture') 'DatabaseOnly' $true
     Assert-Test ($another.BackupStatus -eq 'DATABASE_ONLY' -and $another.CredentialEnrollmentStatus -eq 'FAILED' -and $another.CredentialsFailed -eq 1) 'Pending failure was not visible on the next site.'
+    Assert-Test ($script:retentionOutcome -eq 'SKIPPED_NO_PRUNE' -and (@($prior | Get-FileHash | ForEach-Object Hash) -join ',') -eq ($priorHashes -join ',')) 'NoPrune mutated a pre-existing archive, checksum or manifest during publication and failed enrollment.'
+    Assert-Test ((Complete-BackupRetention $retentionRoot 'PARTIAL' $false) -eq 'SKIPPED_PARTIAL' -and (Test-Path -LiteralPath $prior[0])) 'Partial retention behavior changed.'
+    Assert-Test ((Complete-BackupRetention $retentionRoot 'DATABASE_ONLY' $false) -eq 'PASS') 'Default retention was not applied.'
+    foreach ($old in $prior) {Assert-Test (-not (Test-Path -LiteralPath $old)) 'Default retention did not remove eligible historical fixture.'}
+    Assert-Test ((Get-ChildItem -LiteralPath $dbDir -Filter '*.rar').Count -eq 1) 'Default retention removed the current archive.'
     $programData=$env:ProgramData
     try {
         $env:ProgramData=$dir
