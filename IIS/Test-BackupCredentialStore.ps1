@@ -67,7 +67,7 @@ try {
         @($file,"$file.sha256",$mf)
     }
     $prior=@(Add-RetentionFixture '20250101-010000-000')
-    $priorHashes=@($prior | Get-FileHash | ForEach-Object Hash)
+    $priorHashes=@(foreach ($old in $prior) {(Get-FileHash -LiteralPath $old).Hash})
     $DailyRetention=1;$WeeklyRetention=1;$MonthlyRetention=1
     $script:publicationCount=0
     function Invoke-SiteBackup($Resolved,$Plan,[string]$Destination) {
@@ -99,7 +99,7 @@ try {
     $onlyFailed=[pscustomobject]@{Issues=@();Databases=@([pscustomobject]@{BackupVaultEntry=$collision})}
     $another=Invoke-SiteBackupWithEnrollment @{FailBeforePublish=$false} $onlyFailed (Join-Path $dir 'other-site.fixture') 'DatabaseOnly' $true
     Assert-Test ($another.BackupStatus -eq 'DATABASE_ONLY' -and $another.CredentialEnrollmentStatus -eq 'FAILED' -and $another.CredentialsFailed -eq 1) 'Pending failure was not visible on the next site.'
-    Assert-Test ($script:retentionOutcome -eq 'SKIPPED_NO_PRUNE' -and (@($prior | Get-FileHash | ForEach-Object Hash) -join ',') -eq ($priorHashes -join ',')) 'NoPrune mutated a pre-existing archive, checksum or manifest during publication and failed enrollment.'
+    Assert-Test ($script:retentionOutcome -eq 'SKIPPED_NO_PRUNE' -and (@(foreach ($old in $prior) {(Get-FileHash -LiteralPath $old).Hash}) -join ',') -eq ($priorHashes -join ',')) 'NoPrune mutated a pre-existing archive, checksum or manifest during publication and failed enrollment.'
     Assert-Test ((Complete-BackupRetention $retentionRoot 'PARTIAL' $false) -eq 'SKIPPED_PARTIAL' -and (Test-Path -LiteralPath $prior[0])) 'Partial retention behavior changed.'
     Assert-Test ((Complete-BackupRetention $retentionRoot 'DATABASE_ONLY' $false) -eq 'PASS') 'Default retention was not applied.'
     foreach ($old in $prior) {Assert-Test (-not (Test-Path -LiteralPath $old)) 'Default retention did not remove eligible historical fixture.'}
