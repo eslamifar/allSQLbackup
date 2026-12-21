@@ -898,8 +898,15 @@ function Assert-MySqlBackupMetadata($Client,[string[]]$Base,[hashtable]$Expected
 function Get-PrivilegedMySqlBackupBaseline($Client,[string[]]$Base) {
     $grants=@(Invoke-MySqlNative $Client.Mysql ($Base+@('--execute=SHOW GRANTS FOR CURRENT_USER')) 'metadata probe')
     $account=@(Invoke-MySqlNative $Client.Mysql ($Base+@('--execute=SELECT CURRENT_USER()')) 'metadata probe')
+    $global=@(foreach ($grant in $grants) {
+        if ([string]$grant -match '^GRANT ([A-Z_, ]+) ON \*\.\* TO ') {
+            $Matches[1] -split ',\s*'
+        }
+    })
+    $required=@('SELECT','SHOW VIEW','TRIGGER','EVENT','LOCK TABLES')
+    $missing=@($required | Where-Object {$_ -notin $global})
     if ($account.Count -ne 1 -or [string]$account[0] -notmatch '^root@' -or
-        -not @($grants | Where-Object {[string]$_ -match '^GRANT ALL PRIVILEGES ON \*\.\* TO '}).Count -or
+        ('ALL PRIVILEGES' -notin $global -and $missing.Count) -or
         @($grants | Where-Object {[string]$_ -match '^REVOKE '}).Count) {
         throw 'Cannot independently establish unrestricted MySQL metadata visibility for the selected privileged login.'
     }
