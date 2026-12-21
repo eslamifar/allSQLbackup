@@ -54,6 +54,27 @@ try {
     Assert-Test ($db.User -eq 'backup_fixture' -and $db.BackupExpectedObjects.Routines -eq 1 -and $db.BackupWritersQuiesced) 'Stored MySQL account did not preserve backup gates.'
     $script:BackupCredentialSession['mysql|127.0.0.1|3307'].Credential=[pscredential]::new('root',$cred.Password)
     Assert-Throws {Set-StoredBackupIdentities ([pscustomobject]@{Databases=@($db)}) $dir $counts $false $true} 'Root login accepted.'
+    # Same MySQL endpoint, two site-scoped identities. A saved record is used without prompting.
+    $sa=Get-CredentialRecord $dir 'managed|site-a/|mysql|127.0.0.1|3307'
+    $sb=Get-CredentialRecord $dir 'managed|site-b/|mysql|127.0.0.1|3307'
+    Assert-Test ($sa.Path -ne $sb.Path) 'Managed sites shared a credential record.'
+    $rootFixture=[pscredential]::new('root',$cred.Password)
+    Save-CredentialRecord $sa $rootFixture
+    Save-CredentialRecord $sb $cred
+    function Get-Credential {throw 'Unexpected credential prompt for a saved record.'}
+    $left=[pscustomobject]@{Engine='MySQL';Host='localhost';Port=3307;Name='cms_a';User='app_a';Password='fake';Key='fixture'}
+    $right=$left.PSObject.Copy()
+    Set-StoredBackupIdentities ([pscustomobject]@{Databases=@($left)}) $dir $null $true $true 'site-a/' $true $false
+    Set-StoredBackupIdentities ([pscustomobject]@{Databases=@($right)}) $dir $counts $true $true 'site-b/' $true $false
+    Assert-Test ($left.User -eq 'root' -and $left.ExplicitPrivilegedBackup -and -not $left.BackupExpectedObjects) 'Explicit privileged record demanded manual counts.'
+    Assert-Test ($right.User -eq 'backup_fixture' -and -not $right.ExplicitPrivilegedBackup -and $left.Key -ne $right.Key) 'Managed site scope or account choice was lost.'
+    $missing=$right.PSObject.Copy()
+    Assert-Throws {Set-StoredBackupIdentities ([pscustomobject]@{Databases=@($missing)}) $dir $counts $false $true 'site-missing/' $false $false} 'Unattended managed backup used fallback.'
+    $oldScopeHash=(Get-FileHash -LiteralPath $sa.Path).Hash
+    Assert-Throws {Save-CredentialRecord $sa $cred} 'Existing managed record overwritten without explicit replacement.'
+    Assert-Test ((Get-FileHash -LiteralPath $sa.Path).Hash -eq $oldScopeHash) 'Rejected update changed valid record.'
+    Save-CredentialRecord $sa $cred -Replace
+    Assert-Test ((Read-CredentialRecord $sa).UserName -eq 'backup_fixture') 'Explicit replacement did not persist.'
     # Synthetic publication boundary: the production orchestration is exact; only database/archive I/O is stubbed.
     $retentionRoot=Join-Path $dir 'retention'
     $dbDir=Join-Path $retentionRoot 'Database';$manifestDir=Join-Path $retentionRoot 'Manifests'
