@@ -54,11 +54,13 @@ export PD_MYSQL_FIXTURE_DUMP="$lab/mysqldump"
 unreadable=$(docker exec -e MYSQL_PWD=fixture_no_body_only "$source_db" mysql -h127.0.0.1 -upd_no_body --batch --skip-column-names -e "SELECT COUNT(*) - COUNT(ROUTINE_DEFINITION) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA='pd_fixture' AND ROUTINE_NAME='sample_p'")
 [[ "$unreadable" == '1' ]] || { echo 'Fixture routine is not visible-but-unreadable.' >&2; exit 1; }
 pwsh -NoLogo -NoProfile -File "$(dirname "$0")/Test-MySqlBackup.ps1" -Integration
+for dump_name in verified.sql verified-privileged.sql; do
+docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot -e 'DROP DATABASE IF EXISTS pd_fixture'
 # Keep zero-date validation enabled on the restore session. Only the dump may
 # change its own session mode; the operator must not weaken server settings.
 {
   printf "SET SESSION sql_mode='STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE';\n"
-  cat "$lab/verified.sql"
+  cat "$lab/$dump_name"
   printf "\nSELECT @@SESSION.sql_mode;\n"
 } | docker exec -i -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names > "$lab/restore-mode.txt"
 grep -Fxq 'STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE' "$lab/restore-mode.txt"
@@ -72,3 +74,6 @@ got=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.
 procedure=$(docker exec -e MYSQL_PWD=fixture_admin_only "$restore_db" mysql -h127.0.0.1 -uroot --batch --skip-column-names pd_fixture -e 'CALL sample_p()')
 [[ "$procedure" == '23' ]] || { echo 'Restored procedure result differs.' >&2; exit 1; }
 echo 'PASS: separate MySQL 8.0.41 restore contains all table rows, view, routine, trigger and event.'
+
+echo "PASS: $dump_name independently restored."
+done
