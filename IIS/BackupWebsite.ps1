@@ -896,8 +896,8 @@ function Assert-MySqlBackupMetadata($Client,[string[]]$Base,[hashtable]$Expected
     }
 }
 function Get-PrivilegedMySqlBackupBaseline($Client,[string[]]$Base) {
-    $grants=@(Invoke-MySqlNative $Client.Mysql ($Base+@('--execute=SHOW GRANTS FOR CURRENT_USER')) 'metadata probe')
-    $account=@(Invoke-MySqlNative $Client.Mysql ($Base+@('--execute=SELECT CURRENT_USER()')) 'metadata probe')
+    $grants=Invoke-MySqlNative $Client.Mysql ($Base+@('--execute=SHOW GRANTS FOR CURRENT_USER')) 'metadata probe'
+    $account=Invoke-MySqlNative $Client.Mysql ($Base+@('--execute=SELECT CURRENT_USER()')) 'metadata probe'
     $global=@(foreach ($grant in $grants) {
         if ([string]$grant -match '^GRANT ([A-Z_, ]+) ON \*\.\* TO ') {
             $Matches[1] -split ',\s*'
