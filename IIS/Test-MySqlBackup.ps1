@@ -81,3 +81,14 @@ if ($result.Engine -ne 'MySQL' -or -not (Test-Path -LiteralPath $dump)) {throw '
 if ($env:MYSQL_PWD -ne 'fixture-environment-only' -or $env:MYSQL_TEST_LOGIN_FILE -ne 'fixture-login-path') {throw 'Ambient option settings were not restored.'}
 if (@(Get-ChildItem -LiteralPath $dir -Filter '*.cnf').Count) {throw 'Temporary option file remained.'}
 Write-Host 'PASS: restricted account fails safely; dedicated identity completed the mixed-engine dump.'
+
+# Repeat using the explicitly privileged path, deriving metadata from the disposable server.
+$db.User='pd_no_body';$db.Password='fixture_no_body_only';$db.BackupExpectedObjects=$null
+$db | Add-Member NoteProperty ExplicitPrivilegedBackup $true -Force
+$privilegedDump=Join-Path $dir 'verified-privileged.sql'
+Assert-Rejected {New-MySqlDump $db $dir $privilegedDump} 'unrestricted MySQL metadata visibility'
+if (Test-Path -LiteralPath $privilegedDump) {throw 'Restricted credential produced a privileged dump.'}
+$db.User='root';$db.Password='fixture_admin_only'
+$result=New-MySqlDump $db $dir $privilegedDump
+if ($result.Engine -ne 'MySQL' -or -not (Test-Path -LiteralPath $privilegedDump)) {throw 'No complete privileged fixture dump.'}
+if (@(Get-ChildItem -LiteralPath $dir -Filter '*.cnf').Count) {throw 'Temporary privileged option file remained.'}
