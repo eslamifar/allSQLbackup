@@ -1070,8 +1070,10 @@ function Save-CredentialRecord($Record,[pscredential]$Credential,[switch]$Replac
             $phase='replacement reservation'
             $lockPath=$Record.Path+'.lock'
             Assert-NoReparsePath $lockPath
-            $lock=[IO.File]::Open($lockPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,[int]1,[IO.FileOptions]::DeleteOnClose)
+            $lock=[IO.File]::Open($lockPath,[IO.FileMode]::OpenOrCreate,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
+            $phase='replacement record validation'
             Assert-CredentialRecordFile $Record.Path
+            $phase='replacement record comparison'
             if (-not $ExpectedHash -or (Get-FileHash -LiteralPath $Record.Path -Algorithm SHA256).Hash -cne $ExpectedHash) {
                 throw 'Stored credential changed before replacement.'
             }
