@@ -73,7 +73,8 @@ try {
     $oldScopeHash=(Get-FileHash -LiteralPath $sa.Path).Hash
     Assert-Throws {Save-CredentialRecord $sa $cred} 'Existing managed record overwritten without explicit replacement.'
     Assert-Test ((Get-FileHash -LiteralPath $sa.Path).Hash -eq $oldScopeHash) 'Rejected update changed valid record.'
-    Save-CredentialRecord $sa $cred -Replace
+    Assert-Throws {Save-CredentialRecord $sa $cred -Replace -ExpectedHash ('0'*64)} 'Re-enrollment raced over a record that had changed.'
+    Save-CredentialRecord $sa $cred -Replace -ExpectedHash $oldScopeHash
     Assert-Test ((Read-CredentialRecord $sa).UserName -eq 'backup_fixture') 'Explicit replacement did not persist.'
     # Synthetic publication boundary: the production orchestration is exact; only database/archive I/O is stubbed.
     $retentionRoot=Join-Path $dir 'retention'
