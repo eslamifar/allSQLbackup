@@ -1062,11 +1062,12 @@ function Read-CredentialRecord($Record) {
     finally {if ($clear) {[Array]::Clear($clear,0,$clear.Length)}}
 }
 function Save-CredentialRecord($Record,[pscredential]$Credential,[switch]$Replace,[string]$ExpectedHash) {
-    $clear=$null;$temp=$null;$lock=$null
+    $clear=$null;$temp=$null;$lock=$null;$phase='directory validation'
     try {
         Assert-ProtectedDirectory (Split-Path -LiteralPath $Record.Path)
         Assert-NoReparsePath $Record.Path
         if ($Replace) {
+            $phase='replacement reservation'
             $lockPath=$Record.Path+'.lock'
             Assert-NoReparsePath $lockPath
             $lock=[IO.File]::Open($lockPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,[int]1,[IO.FileOptions]::DeleteOnClose)
@@ -1075,18 +1076,21 @@ function Save-CredentialRecord($Record,[pscredential]$Credential,[switch]$Replac
                 throw 'Stored credential changed before replacement.'
             }
         }
+        $phase='credential protection'
         $data=@{Version=1;User=$Credential.UserName;Password=$Credential.GetNetworkCredential().Password}
         $clear=[Text.Encoding]::UTF8.GetBytes(($data | ConvertTo-Json -Compress));$data=$null
         $cipher=[Security.Cryptography.ProtectedData]::Protect($clear,$Record.Entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $phase='encrypted staging'
         $temp=$Record.Path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
         $fs=[IO.File]::Open($temp,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
         try {$fs.Write($cipher,0,$cipher.Length);$fs.Flush($true)} finally {$fs.Dispose()}
         Assert-CredentialRecordFile $temp
+        $phase='vault publication'
         if ($Replace) {
             Assert-CredentialRecordFile $Record.Path
-            [IO.File]::Replace($temp,$Record.Path,$null)
+            [IO.File]::Replace($temp,$Record.Path,[System.Management.Automation.Language.NullString]::Value)
         } else {[IO.File]::Move($temp,$Record.Path)}
-    } catch {throw 'Credential enrollment was not saved; existing files were not replaced.'}
+    } catch {throw "Credential enrollment was not saved ($phase); existing files were not replaced."}
     finally {
         if ($lock) {$lock.Dispose()}
         if ($clear) {[Array]::Clear($clear,0,$clear.Length)}
