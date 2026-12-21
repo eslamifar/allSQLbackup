@@ -49,8 +49,37 @@ jobs:
           # Never publish setup logs: all authentication is synthetic and disappears with the VM.
           try {
             $config=@('/QUIET','/ACTION=Install','/FEATURES=SQLENGINE','/INSTANCENAME=PDLAB','/IACCEPTSQLSERVERLICENSETERMS','/TCPENABLED=0','/NPENABLED=0','/BROWSERSVCSTARTUPTYPE=Disabled','/UpdateEnabled=False','/SECURITYMODE=SQL',('/SAPWD="'+$password+'"'),('/SQLSYSADMINACCOUNTS="'+$identity+'"'))
+            $setupStart=Get-Date
             try {$proc=Start-Process -FilePath $setup -ArgumentList $config -Wait -PassThru} catch {throw 'Could not launch Express setup (redacted).'}
-            if ($proc.ExitCode -ne 0) {throw "Express installation did not complete successfully, exit $($proc.ExitCode)."}
+            if ($proc.ExitCode -ne 0) {
+              # Only fixed labels and numeric identifiers. Never print installer logs or provider messages.
+              foreach ($drive in @($env:SystemDrive,([IO.Path]::GetPathRoot($lab).TrimEnd('\'))) | Select-Object -Unique) {
+                try {
+                  $sector=@(fsutil fsinfo sectorinfo $drive 2>$null)
+                  foreach ($line in $sector) {
+                    if ($line -match '^\s*(LogicalBytesPerSector|PhysicalBytesPerSectorForAtomicity|PhysicalBytesPerSectorForPerformance|FileSystemEffectivePhysicalBytesPerSectorForAtomicity)\s*:\s*([0-9]+)\s*$') {
+                      Write-Host "Diagnostic volume $drive $($Matches[1])=$($Matches[2])"
+                    }
+                  }
+                } catch {Write-Host 'Sector geometry unavailable (detail withheld).'}
+              }
+              $events=@(Get-WinEvent -FilterHashtable @{LogName='Application';StartTime=$setupStart} -ErrorAction SilentlyContinue | Where-Object {$_.ProviderName -eq 'MSSQL$PDLAB'})
+              if ($events.Count) {
+                $ids=(@($events | Select-Object -ExpandProperty Id -Unique) -join ',')
+                Write-Host "SQL Server Application event IDs: $ids"
+              }
+              $sqlErrorLog='Microsoft SQL Server\MSSQL16.PDLAB\MSSQL\Log\ERRORLOG'
+              $errorPath=Join-Path $env:ProgramFiles $sqlErrorLog
+              if (Test-Path -LiteralPath $errorPath -PathType Leaf) {
+                $codes=@(Get-Content -LiteralPath $errorPath -Tail 700 | ForEach-Object {
+                  if ($_ -match '\bError:\s*(\d{3,5}),\s*Severity:\s*(\d{1,2}),\s*State:\s*(\d{1,3})') {
+                    "$($Matches[1])/$($Matches[2])/$($Matches[3])"
+                  }
+                } | Select-Object -Unique)
+                if ($codes.Count) {Write-Host "SQL ERRORLOG number/severity/state: $($codes -join ',')"}
+              }
+              throw "Express installation did not complete successfully, exit $($proc.ExitCode)."
+            }
           } finally {$config=$null;$password=$null}
           Write-Host 'PASS: installed ephemeral native named SQL Server Express service.'
           $phase='load exact backup functions'
@@ -97,7 +126,9 @@ jobs:
               # The SQL service received only the isolated mode folder; restore files stay inside it.
               $phase="restore and compare synthetic fixture ($mode)"
               $restore='pd_ci_restore_'+$mode
-              $null=Invoke-Fixture "RESTORE DATABASE [$restore] FROM DISK=@path WITH CHECKSUM, MOVE N'pd_ci_source' TO @dat, MOVE N'pd_ci_source_log' TO @log" $path (Join-Path $dir 'restore.mdf') (Join-Path $dir 'restore.ldf')
+              $moveData=(Join-Path $dir 'restore.mdf').Replace("'","''")
+              $moveLog=(Join-Path $dir 'restore.ldf').Replace("'","''")
+              $null=Invoke-Fixture "RESTORE DATABASE [$restore] FROM DISK=@path WITH CHECKSUM, MOVE N'pd_ci_source' TO N'$moveData', MOVE N'pd_ci_source_log' TO N'$moveLog'" $path
               $row=Invoke-Fixture "SELECT CONVERT(varchar(8),Payload,2) FROM [$restore].dbo.Fixture WHERE Id=17 AND (SELECT COUNT(*) FROM [$restore].dbo.Fixture)=1"
               if ($row -cne '0102ABFF') {throw 'Restored fixture did not match.'}
               Write-Host "PASS: $mode Windows Shared Memory backup, VERIFYONLY, separate database restore and synthetic row comparison."
