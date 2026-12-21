@@ -1153,6 +1153,7 @@ function Set-StoredBackupIdentities($Plan,[string]$Directory,[hashtable]$Baselin
             $null=$b.Remove('User ID');$null=$b.Remove('Password');$b['Pooling']=$false
             $secret=$credential.Password.Copy();$secret.MakeReadOnly()
             $db.Connection=$b.psbase.ConnectionString
+            $db | Add-Member NoteProperty BackupSqlEndpoint $target -Force
             $db | Add-Member NoteProperty StoredSqlCredential ([Data.SqlClient.SqlCredential]::new($credential.UserName,$secret)) -Force
         }
         $db | Add-Member NoteProperty BackupVaultEntry $entry -Force
@@ -1208,15 +1209,22 @@ function Get-SqlBackupConnectionIdentity($Connection,$Db) {
     $query=$Connection.CreateCommand()
     try {
         $query.CommandTimeout=30
-        $query.CommandText="SELECT CAST(SERVERPROPERTY('MachineName') AS nvarchar(128)), DB_NAME(), COALESCE(CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)), ''), CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), COALESCE(CAST(CONNECTIONPROPERTY('net_transport') AS nvarchar(40)), '')"
+        $query.CommandText="SELECT CAST(SERVERPROPERTY('MachineName') AS nvarchar(128)), DB_NAME(), COALESCE(CAST(SERVERPROPERTY('InstanceName') AS nvarchar(128)), ''), CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), COALESCE(CAST(CONNECTIONPROPERTY('net_transport') AS nvarchar(40)), ''), COALESCE(CAST(CONNECTIONPROPERTY('local_tcp_port') AS int), 0)"
         $reader=$query.ExecuteReader()
         try {
             if (-not $reader.Read()) {throw 'SQL Server identity unavailable.'}
-            $machine=$reader.GetString(0);$actual=$reader.GetString(1);$instance=$reader.GetString(2);$version=$reader.GetString(3);$transport=$reader.GetString(4)
+            $machine=$reader.GetString(0);$actual=$reader.GetString(1);$instance=$reader.GetString(2);$version=$reader.GetString(3);$transport=$reader.GetString(4);$localPort=$reader.GetInt32(5)
         } finally {$reader.Dispose()}
     } catch {throw "Database [$($Db.Name)]: SQL Server identity query failed (redacted)."}
     finally {$query.Dispose()}
     if ($machine -ine $env:COMPUTERNAME -or $actual -ne $Db.Name) {throw 'Only local SQL Server instances with matching database are supported; remote SQL backup needs a server-side destination.'}
+    if ($Db.BackupSqlEndpoint -like 'sqlserver|lpc:*') {
+        $parts=$Db.BackupSqlEndpoint -split '\\',2
+        $expectedInstance=if ($parts.Count -eq 2) {$parts[1]} else {''}
+        if ($transport -ne 'Shared memory' -or $instance -ine $expectedInstance) {throw 'SQL Server instance does not match the stored Shared Memory endpoint.'}
+    } elseif ($Db.BackupSqlEndpoint -match '^sqlserver\|tcp:127\.0\.0\.1,([0-9]+)$') {
+        if ($transport -ne 'TCP' -or $localPort -ne [int]$Matches[1]) {throw 'SQL Server did not confirm the stored TCP port.'}
+    }
     if ($Db.RequiresLocalSharedMemory -and ($transport -ne 'Shared memory' -or $instance)) {
         throw 'Local mode requires Shared Memory on the default instance; backup refused.'
     }
