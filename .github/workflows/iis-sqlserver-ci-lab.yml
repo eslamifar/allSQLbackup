@@ -1,0 +1,109 @@
+name: Opt-in disposable SQL Server Windows lab
+on:
+  push:
+    branches: [pd/iis-sqlserver-ci-lab]
+    paths: [.github/workflows/iis-sqlserver-ci-lab.yml]
+permissions:
+  contents: read
+jobs:
+  sql_local_restore:
+    if: github.ref == 'refs/heads/pd/iis-sqlserver-ci-lab'
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install signed Express media and verify disposable Shared Memory backups
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $progressPreference = 'SilentlyContinue'
+          Add-Type -AssemblyName System.Data
+          $principal=[Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+          if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Hosted runner requires local Administrator.'}
+          $lab = Join-Path $env:RUNNER_TEMP ('pd-sql-lab-'+[guid]::NewGuid().ToString('N'))
+          $media = Join-Path $lab 'SQLEXPR_x64_ENU.exe'
+          $setupDir = Join-Path $lab 'media'
+          $dataDir = Join-Path $lab 'Backups and Restore'
+          $null = New-Item -ItemType Directory -Path $lab,$setupDir,$dataDir
+          $uri = 'https://download.microsoft.com/download/3/8/d/38de7036-2433-4207-8eae-06e247e17b25/SQLEXPR_x64_ENU.exe'
+          $hash = '2e61c8bbde6021f9026c54ad9db4bbb1227e68761d4c00a6a50a2c70fe7afe05'
+          Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $media -TimeoutSec 300
+          if ((Get-FileHash -LiteralPath $media -Algorithm SHA256).Hash -ine $hash) { throw 'Express media does not match pinned Microsoft download.' }
+          $signature=Get-AuthenticodeSignature -LiteralPath $media
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') {throw 'Express media publisher validation failed.'}
+          Write-Host 'PASS: pinned Express media and Microsoft Authenticode signature.'
+          $extract=Start-Process -FilePath $media -ArgumentList @('/Q',('/X:"'+$setupDir+'"')) -Wait -PassThru
+          if ($extract.ExitCode -ne 0) {throw "Express extraction failed, exit $($extract.ExitCode)."}
+          $setup=Join-Path $setupDir 'setup.exe'
+          $setupSig=Get-AuthenticodeSignature -LiteralPath $setup
+          if ($setupSig.Status -ne 'Valid' -or $setupSig.SignerCertificate.Subject -notmatch '(^|, )CN=Microsoft Corporation(,|$)') {throw 'Express setup publisher validation failed.'}
+          if (Get-Service -Name 'MSSQL$PDLAB' -ErrorAction SilentlyContinue) {throw 'Expected a fresh Windows runner.'}
+          $identity=[Security.Principal.WindowsIdentity]::GetCurrent().Name
+          $password=('Ci@1-'+[guid]::NewGuid().ToString('N')+'Z!')
+          $securePassword=ConvertTo-SecureString $password -AsPlainText -Force
+          $securePassword.MakeReadOnly()
+          # SQL Server Express 2022 licensing: free installation, disposable synthetic-only engine.
+          # https://www.microsoft.com/en-us/download/details.aspx?id=108838
+          # Never publish setup logs: all authentication is synthetic and disappears with the VM.
+          try {
+            $config=@('/QUIET','/ACTION=Install','/FEATURES=SQLENGINE','/INSTANCENAME=PDLAB','/IACCEPTSQLSERVERLICENSETERMS','/TCPENABLED=0','/NPENABLED=0','/BROWSERSVCSTARTUPTYPE=Disabled','/UpdateEnabled=False','/SECURITYMODE=SQL',('/SAPWD="'+$password+'"'),('/SQLSYSADMINACCOUNTS="'+$identity+'"'))
+            try {$proc=Start-Process -FilePath $setup -ArgumentList $config -Wait -PassThru} catch {throw 'Could not launch Express setup (redacted).'}
+            if ($proc.ExitCode -ne 0) {throw "Express installation did not complete successfully, exit $($proc.ExitCode)."}
+          } finally {$config=$null;$password=$null}
+          Write-Host 'PASS: installed ephemeral native named SQL Server Express service.'
+          $phase='load exact backup functions'
+          try {
+            $tokens=$null;$errors=$null
+            $ast=[System.Management.Automation.Language.Parser]::ParseFile((Join-Path $pwd 'IIS\BackupWebsite.ps1'),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) {throw 'Parse failed.'}
+            . ([scriptblock]::Create((@($ast.EndBlock.Statements | Where-Object {$_ -is [System.Management.Automation.Language.FunctionDefinitionAst]}).Extent.Text -join [Environment]::NewLine)))
+            $MinFreeSpaceGB=0
+            $master=[Data.SqlClient.SqlConnection]::new('Data Source=lpc:.\PDLAB;Initial Catalog=master;Integrated Security=True;Pooling=False;TrustServerCertificate=False')
+            function Invoke-Fixture([string]$Statement,[string]$Path,[string]$Data,[string]$Log) {
+              $command=$master.CreateCommand()
+              try {
+                $command.CommandTimeout=120
+                $command.CommandText=$Statement
+                foreach ($param in @{path=$Path;dat=$Data;log=$Log}.GetEnumerator()) {
+                  if ($param.Value) {
+                    $null=$command.Parameters.Add('@'+$param.Key,[Data.SqlDbType]::NVarChar,4000)
+                    $command.Parameters['@'+$param.Key].Value=$param.Value
+                  }
+                }
+                $command.ExecuteScalar()
+              } finally {$command.Dispose()}
+            }
+            $phase='create synthetic source'
+            $master.Open()
+            $transport=Invoke-Fixture "SELECT CONNECTIONPROPERTY('net_transport')"
+            if ($transport -ne 'Shared memory') {throw 'Unexpected transport.'}
+            $null=Invoke-Fixture 'CREATE DATABASE pd_ci_source'
+            $null=Invoke-Fixture "CREATE TABLE pd_ci_source.dbo.Fixture(Id int NOT NULL PRIMARY KEY, Payload varbinary(8) NOT NULL); INSERT INTO pd_ci_source.dbo.Fixture VALUES (17,0x0102ABFF);"
+            foreach ($mode in @('windows','sa')) {
+              $phase="prepare $mode credential"
+              $dir=Join-Path $dataDir $mode
+              $null=New-Item -ItemType Directory -Path $dir
+              $path=Join-Path $dir 'fixture.bak'
+              $conn='Data Source=lpc:.\PDLAB;Initial Catalog=pd_ci_source;Pooling=False;Persist Security Info=False;TrustServerCertificate=False'
+              $db=[pscustomobject]@{Name='pd_ci_source';Connection=$conn+';Integrated Security='+($mode -eq 'windows');IntegratedSecurity=($mode -eq 'windows');BackupSqlEndpoint='sqlserver|lpc:.\pdlab';ExplicitPrivilegedBackup=($mode -eq 'sa')}
+              if ($mode -eq 'sa') {
+                $db|Add-Member NoteProperty StoredSqlCredential ([Data.SqlClient.SqlCredential]::new('sa',$securePassword))
+              }
+              $phase="production BACKUP and VERIFYONLY ($mode)"
+              $result=New-SqlServerBackup $db $path
+              if ($result.Engine -ne 'SQLServer' -or -not (Test-Path -LiteralPath $path -PathType Leaf)) {throw 'Backup not produced.'}
+              # The SQL service received only the isolated mode folder; restore files stay inside it.
+              $phase="restore and compare synthetic fixture ($mode)"
+              $restore='pd_ci_restore_'+$mode
+              $null=Invoke-Fixture "RESTORE DATABASE [$restore] FROM DISK=@path WITH CHECKSUM, MOVE N'pd_ci_source' TO @dat, MOVE N'pd_ci_source_log' TO @log" $path (Join-Path $dir 'restore.mdf') (Join-Path $dir 'restore.ldf')
+              $row=Invoke-Fixture "SELECT CONVERT(varchar(8),Payload,2) FROM [$restore].dbo.Fixture WHERE Id=17 AND (SELECT COUNT(*) FROM [$restore].dbo.Fixture)=1"
+              if ($row -cne '0102ABFF') {throw 'Restored fixture did not match.'}
+              Write-Host "PASS: $mode Windows Shared Memory backup, VERIFYONLY, separate database restore and synthetic row comparison."
+            }
+          } catch {throw "Disposable SQL lab failed during $phase (provider detail withheld)."}
+          finally {
+            if ($master) {$master.Dispose()}
+            $securePassword.Dispose()
+          }
