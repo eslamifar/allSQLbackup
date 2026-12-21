@@ -34,7 +34,13 @@ $BackupMode = 'Full'
 $ScriptVersion = '4.11-managed-preview'
 $InteractiveRun = ($PSBoundParameters.Count -eq 0 -or ($PSBoundParameters.Count -eq 1 -and $ReplaceBackupCredentials))
 if ($ReplaceBackupCredentials -and -not $InteractiveRun) {throw 'Use -ReplaceBackupCredentials by itself to explicitly start interactive replacement.'}
-if ($ManagedBackupCredentials) {$UseBackupCredentialStore=$true}
+if ($ManagedBackupCredentials) {
+    if (-not $PSBoundParameters.ContainsKey('Sites') -or -not $PSBoundParameters.ContainsKey('BackupBase')) {
+        throw 'Specify explicit sites and a backup destination for unattended managed backups.'
+    }
+    $UseBackupCredentialStore=$true
+    $NoPrune=$true
+}
 if (-not $InteractiveRun -and $ManagedBackupCredentials -and $EnrollBackupCredential) {throw 'Managed unattended runs cannot enroll credentials. Start the script interactively.'}
 $DailyRetention = 14
 $WeeklyRetention = 8
@@ -938,7 +944,11 @@ function New-MySqlDump($Db,[string]$Stage,[string]$File) {
             $engines=Invoke-MySqlNative $client.Mysql ($base+@('--execute=SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_TYPE=''BASE TABLE'' AND (ENGINE IS NULL OR UPPER(ENGINE) <> ''INNODB'')')) 'engine probe'
             $engineRows=@($engines | Where-Object {[string]$_ -match '^\d+$'})
             if ($engineRows.Count -ne 1) {throw 'MySQL storage engine probe failed.'}
-            if ([long]$engineRows[0] -gt 0 -and -not $Db.BackupWritersQuiesced) {
+            if ([long]$engineRows[0] -gt 0 -and -not $Db.BackupWritersQuiesced -and $InteractiveRun -and $ManagedBackupCredentials -and -not $script:ManagedMySqlQuiescenceAsked) {
+                $script:ManagedMySqlQuiescenceAsked=$true
+                $script:ManagedMySqlQuiesced=((Read-Host 'Non-InnoDB tables were found. If writes, DDL and scheduled DB jobs are paused for ALL selected MySQL databases until backup completes, type QUIESCED') -ceq 'QUIESCED')
+            }
+            if ([long]$engineRows[0] -gt 0 -and -not $Db.BackupWritersQuiesced -and -not ($InteractiveRun -and $ManagedBackupCredentials -and $script:ManagedMySqlQuiesced)) {
                 throw 'MySQL non-InnoDB tables found. Quiesce application writes and scheduled database jobs for the full dump, then confirm with -MySqlWritersQuiesced.'
             }
             Assert-MySqlBackupMetadata $client $base $expected
@@ -1044,11 +1054,20 @@ function Read-CredentialRecord($Record) {
     } catch {throw 'Cannot open credential for this endpoint and Windows identity; no application-login fallback.'}
     finally {if ($clear) {[Array]::Clear($clear,0,$clear.Length)}}
 }
-function Save-CredentialRecord($Record,[pscredential]$Credential,[switch]$Replace) {
-    $clear=$null;$temp=$null
+function Save-CredentialRecord($Record,[pscredential]$Credential,[switch]$Replace,[string]$ExpectedHash) {
+    $clear=$null;$temp=$null;$lock=$null
     try {
         Assert-ProtectedDirectory (Split-Path -LiteralPath $Record.Path)
         Assert-NoReparsePath $Record.Path
+        if ($Replace) {
+            $lockPath=$Record.Path+'.lock'
+            Assert-NoReparsePath $lockPath
+            $lock=[IO.File]::Open($lockPath,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,[int]1,[IO.FileOptions]::DeleteOnClose)
+            Assert-CredentialRecordFile $Record.Path
+            if (-not $ExpectedHash -or (Get-FileHash -LiteralPath $Record.Path -Algorithm SHA256).Hash -cne $ExpectedHash) {
+                throw 'Stored credential changed before replacement.'
+            }
+        }
         $data=@{Version=1;User=$Credential.UserName;Password=$Credential.GetNetworkCredential().Password}
         $clear=[Text.Encoding]::UTF8.GetBytes(($data | ConvertTo-Json -Compress));$data=$null
         $cipher=[Security.Cryptography.ProtectedData]::Protect($clear,$Record.Entropy,[Security.Cryptography.DataProtectionScope]::CurrentUser)
@@ -1062,6 +1081,7 @@ function Save-CredentialRecord($Record,[pscredential]$Credential,[switch]$Replac
         } else {[IO.File]::Move($temp,$Record.Path)}
     } catch {throw 'Credential enrollment was not saved; existing files were not replaced.'}
     finally {
+        if ($lock) {$lock.Dispose()}
         if ($clear) {[Array]::Clear($clear,0,$clear.Length)}
         if ($temp -and (Test-Path -LiteralPath $temp -PathType Leaf)) {Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue}
     }
@@ -1078,6 +1098,8 @@ function Set-StoredBackupIdentities($Plan,[string]$Directory,[hashtable]$Baselin
             $record=Get-CredentialRecord $Directory $entryKey
             $pending=$false
             $existing=Test-Path -LiteralPath $record.Path
+            $priorHash=$null
+            if ($existing -and $Replace) {Assert-CredentialRecordFile $record.Path;$priorHash=(Get-FileHash -LiteralPath $record.Path -Algorithm SHA256).Hash}
             if ($existing -and -not $Replace) {$credential=Read-CredentialRecord $record}
             elseif ($Enroll) {
                 if ($Interactive) {
@@ -1092,7 +1114,7 @@ function Set-StoredBackupIdentities($Plan,[string]$Directory,[hashtable]$Baselin
                 }
                 $pending=$true
             } else {throw 'No enrolled credential; open the interactive script to enroll it. No fallback.'}
-            $entry=[pscustomobject]@{Record=$record;Credential=$credential;Pending=$pending;SaveFailed=$false;Replace=($existing -and $Replace)}
+            $entry=[pscustomobject]@{Record=$record;Credential=$credential;Pending=$pending;SaveFailed=$false;Replace=($existing -and $Replace);ExpectedHash=$priorHash}
             $script:BackupCredentialSession[$entryKey]=$entry
         }
         $credential=$entry.Credential
@@ -1582,7 +1604,7 @@ function Invoke-SiteBackupWithEnrollment($Resolved,$Plan,[string]$Destination,[s
             if (-not $entry -or -not $entry.Pending -or -not $seen.Add($entry.Record.Path)) {continue}
             if ($entry.SaveFailed) {$failed++;continue}
             try {
-                Save-CredentialRecord $entry.Record $entry.Credential -Replace:$entry.Replace
+                Save-CredentialRecord $entry.Record $entry.Credential -Replace:$entry.Replace -ExpectedHash $entry.ExpectedHash
                 $entry.Pending=$false
                 $saved++
             } catch {
@@ -1683,7 +1705,7 @@ try {
         $UseBackupCredentialStore=$true
         $EnrollBackupCredential=$true
         $NoPrune=$true
-        $MySqlWritersQuiesced=((Read-Host 'If all selected MySQL databases have no writes or DDL and scheduled DB jobs will stay paused for the complete backup, type QUIESCED; otherwise press Enter') -ceq 'QUIESCED')
+        $script:ManagedMySqlQuiescenceAsked=$false
     }
     if ($UseBackupCredentialStore) {
         if ($MySqlBackupCredential -or $MySqlExpectedObjects -or $LocalSqlWindowsAuth -or $Discover -or $WhatIf -or $FilesOnly -or $IISOnly -or $ShowStatus -or $TestSqlConnection) {
