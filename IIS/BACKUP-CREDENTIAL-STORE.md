@@ -1,4 +1,4 @@
-# IIS dedicated backup credentials (V4.11 preview)
+# IIS dedicated backup credentials (V4.12 preview)
 
 Draft only. Builds on PR #9. Do not copy this branch to a production IIS host or save a production credential until the Windows SQL/MySQL test matrix and independent restores pass. Main and automatic updating are unaffected.
 
@@ -7,3 +7,8 @@ Draft only. Builds on PR #9. Do not copy this branch to a production IIS host or
 - `-BackupMySqlObjectCounts` takes four independent DBA-verified counts (Views, Triggers, Routines, Events) per key such as `mysql|127.0.0.1|3307|schema_name`. Do not guess missing counts. A true writer pause is required by the existing mixed-engine gate; the switch does not create one. Review per-instance routine visibility and retain the independent restore gate.
 - SQL uses local transport or explicit local TCP, preserves configured TLS options, and requires a distinct non-sysadmin login. Existing COPY_ONLY, CHECKSUM and RESTORE VERIFYONLY are unchanged. Microsoft's verification permission can exceed a database backup role: do not add server/database creation rights just to pass this preview; prove backup and verification permissions in the lab and separate verifier identity if needed. No directory privilege changes outside the existing SQL service staging path.
 - Before release: prove at least two MySQL endpoints with different passwords, a true routine-visibility failure and isolated restore, SQL default/named and Windows-auth restores, ISE prompt behavior, DPAPI wrong user and cross-endpoint tests, repeat runs without prompts, corrupt file and rotation behavior, no plaintext on disk outside isolated transient MySQL staging, and no leaks to logs/reports/archives. Rotate by approved re-enrollment; no automatic overwrite or production switching is implemented in this draft.
+
+
+### Windows MySQL client charset regression
+
+The preview pins the query client charset to utf8mb4 for both discovery and metadata. A known two-line cp720 fallback may be removed only from native stderr after exit 0; nonzero exits and unexpected diagnostics fail closed. The dump remains strict. Interactive runs preserve existing archives in every menu mode. Test only on a disposable IIS/Windows host, with a new protected local destination. Actual MySQL 5.7/8.0 Windows host behavior remains separate from the synthetic Windows native fixture and Linux MySQL restore.

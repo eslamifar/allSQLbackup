@@ -44,6 +44,106 @@ $c=[pscredential]::new('pd_backup',$secure)
 Set-MySqlBackupIdentity $plan $c $expected $false
 if ($plan.Databases[0].User -ne 'pd_backup' -or $plan.Databases[0].Name -ne 'pd_fixture') {throw 'Backup identity assignment changed the target.'}
 Write-Host 'PASS: MySQL option profiles, omission guards, and safe diagnostics.'
+# Exercise the actual native wrapper on Windows PowerShell 5.1, rather than a mock of its returned rows.
+if ($PSVersionTable.PSVersion.Major -eq 5 -and $env:OS -eq 'Windows_NT') {
+    $nativeDir=Join-Path $env:TEMP ('pd-mysql-native-test-'+[guid]::NewGuid().ToString('N'))
+    $oldCase=$env:PD_MYSQL_NATIVE_FIXTURE_CASE
+    $oldSeries=$env:PD_MYSQL_NATIVE_SERVER_SERIES
+    try {
+        $null=New-Item -ItemType Directory -Path $nativeDir
+        $native=Join-Path $nativeDir 'mysql-fixture.exe'
+        $source=@'
+using System;
+using System.IO;
+class NativeFixture {
+    public static int Main(string[] args) {
+        string mode = Environment.GetEnvironmentVariable("PD_MYSQL_NATIVE_FIXTURE_CASE") ?? "clean";
+        string series = Environment.GetEnvironmentVariable("PD_MYSQL_NATIVE_SERVER_SERIES") ?? "8.0";
+        if (Array.IndexOf(args, "--version") >= 0) {
+            string path = Environment.GetCommandLineArgs()[0];
+            Console.WriteLine("mysqldump Ver " + (path.Contains("5.7") ? "5.7.44" : "8.0.41"));
+            return 0;
+        }
+        if (Array.IndexOf(args, "--default-character-set=utf8mb4") < 0) {
+            Console.Error.WriteLine("ERROR 1064 fixture expected explicit utf8mb4");
+            return 2;
+        }
+        if (mode == "auth") {
+            Console.Error.WriteLine("ERROR 1045 (28000): Access denied; FAKE_SECRET");
+            return 1;
+        }
+        string unknown = "mysql: Unknown OS character set 'cp720'.";
+        string fallback = "mysql: Switching to the default character set 'utf8mb4'.";
+        if (mode == "locale" || mode == "extraError") {
+            Console.Error.WriteLine(unknown);
+            Console.Error.WriteLine(fallback);
+        }
+        if (mode == "extraError") Console.Error.WriteLine("unexpected fixture diagnostics");
+        if (mode == "stdoutLocale") {
+            Console.WriteLine(unknown);
+            Console.WriteLine(fallback);
+        }
+        if (Array.IndexOf(args, "--execute=SELECT VERSION()") >= 0) {
+            Console.WriteLine(series == "5.7" ? "5.7.44" : "8.0.41");
+        } else if (Array.IndexOf(args, "--execute=SHOW GRANTS FOR CURRENT_USER") >= 0) {
+            if (mode == "missing") Console.WriteLine("GRANT SELECT ON *.* TO root");
+            else Console.WriteLine("GRANT SELECT, SHOW VIEW, TRIGGER, EVENT, LOCK TABLES ON *.* TO root");
+            if (mode == "revoke") Console.WriteLine("REVOKE SELECT ON fixture.* FROM root");
+        } else if (Array.IndexOf(args, "--execute=SELECT CURRENT_USER()") >= 0) {
+            if (mode == "extraStdout") Console.WriteLine("unexpected fixture row");
+            Console.WriteLine(mode == "account" ? "other@localhost" : "root@localhost");
+        } else {
+            Console.WriteLine("1\t1\t1\t1");
+        }
+        return 0;
+    }
+}
+'@
+        Add-Type -TypeDefinition $source -Language CSharp -OutputAssembly $native -OutputType ConsoleApplication
+        $fixtureClient=[pscustomobject]@{Mysql=$native}
+        $argsBase=@(Get-MySqlProbeArguments 'fixture.cnf' 'pd_fixture' '127.0.0.1' 3307)
+        if ($argsBase[0] -ne '--defaults-file=fixture.cnf' -or '--default-character-set=utf8mb4' -notin $argsBase) {throw 'Probe options were not pinned.'}
+        foreach ($case in @('clean','locale')) {
+            $env:PD_MYSQL_NATIVE_FIXTURE_CASE=$case
+            $counts=Get-PrivilegedMySqlBackupBaseline $fixtureClient $argsBase
+            if ($counts.Count -ne 4 -or $counts.Routines -ne 1) {throw 'Valid native rows were rejected.'}
+        }
+        foreach ($entry in @(
+            @{Case='extraError';Expected='unexpected native diagnostics'},
+            @{Case='stdoutLocale';Expected='unrestricted MySQL metadata visibility'},
+            @{Case='extraStdout';Expected='unrestricted MySQL metadata visibility'},
+            @{Case='account';Expected='unrestricted MySQL metadata visibility'},
+            @{Case='missing';Expected='unrestricted MySQL metadata visibility'},
+            @{Case='revoke';Expected='unrestricted MySQL metadata visibility'},
+            @{Case='auth';Expected='1045'})) {
+            $env:PD_MYSQL_NATIVE_FIXTURE_CASE=$entry.Case
+            Assert-Rejected {Get-PrivilegedMySqlBackupBaseline $fixtureClient $argsBase} $entry.Expected
+        }
+        $env:PD_MYSQL_NATIVE_FIXTURE_CASE='locale'
+        Assert-Rejected {Invoke-MySqlNative $native $argsBase 'dump'} 'dump failed'
+        # Discovery must send the charset option and still choose the matching dump binary.
+        $ProgramFolders=@($nativeDir)
+        foreach ($series in @('5.7','8.0')) {
+            $bin=Join-Path $nativeDir ("MySQL\MySQL Server $series\bin")
+            $null=New-Item -ItemType Directory -Path $bin -Force
+            Copy-Item -LiteralPath $native -Destination (Join-Path $bin 'mysql.exe')
+            Copy-Item -LiteralPath $native -Destination (Join-Path $bin 'mysqldump.exe')
+        }
+        $env:PD_MYSQL_NATIVE_FIXTURE_CASE='clean'
+        foreach ($series in @('5.7','8.0')) {
+            $env:PD_MYSQL_NATIVE_SERVER_SERIES=$series
+            $matched=Find-MySqlClient 'fixture.cnf' 'pd_fixture' '127.0.0.1' 3307
+            if ($matched.Series -ne $series -or $matched.Dump -notlike "*MySQL Server $series\*") {throw 'Discovery selected the wrong client pair.'}
+        }
+        $env:PD_MYSQL_NATIVE_FIXTURE_CASE='auth'
+        Assert-Rejected {Find-MySqlClient 'fixture.cnf' 'pd_fixture' '127.0.0.1' 3307} '1045'
+        Write-Host 'PASS: Windows native charset warnings, exact stdout, authentication and matching 5.7/8.0 client fixtures.'
+    } finally {
+        $env:PD_MYSQL_NATIVE_FIXTURE_CASE=$oldCase
+        $env:PD_MYSQL_NATIVE_SERVER_SERIES=$oldSeries
+        if (Test-Path -LiteralPath $nativeDir) {Remove-Item -LiteralPath $nativeDir -Recurse -Force}
+    }
+}
 if (-not $Integration) {return}
 if (-not $env:PD_MYSQL_FIXTURE_DIR -or -not $env:PD_MYSQL_FIXTURE_MYSQL -or -not $env:PD_MYSQL_FIXTURE_DUMP) {
     throw 'Run this integration test through Test-MySqlBackupLab.sh.'

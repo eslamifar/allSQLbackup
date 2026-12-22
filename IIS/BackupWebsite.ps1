@@ -31,7 +31,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $BackupMode = 'Full'
-$ScriptVersion = '4.11-managed-preview'
+$ScriptVersion = '4.12-preview'
 $InteractiveRun = ($PSBoundParameters.Count -eq 0 -or ($PSBoundParameters.Count -eq 1 -and $ReplaceBackupCredentials))
 if ($ReplaceBackupCredentials -and -not $InteractiveRun) {throw 'Use -ReplaceBackupCredentials by itself to explicitly start interactive replacement.'}
 if ($ManagedBackupCredentials) {
@@ -496,6 +496,10 @@ function Quote-MySqlOption([string]$Value) {
     return '"' + $Value.Replace('\','\\').Replace('"','\"').Replace("`r",'\r').Replace("`n",'\n').Replace("`t",'\t') + '"'
 }
 
+function Get-MySqlProbeArguments([string]$OptionFile,[string]$Database,[string]$HostName,[int]$Port) {
+    # Explicitly choose the client connection charset; do not depend on Windows console code pages.
+    @("--defaults-file=$OptionFile",'--protocol=TCP','--default-character-set=utf8mb4',"--host=$HostName","--port=$Port","--database=$Database",'--batch','--skip-column-names','--raw')
+}
 function Find-MySqlClient([string]$OptionFile,[string]$Database,[string]$HostName,[int]$Port) {
     $clients = @(
         foreach ($folder in $ProgramFolders) {
@@ -523,7 +527,8 @@ function Find-MySqlClient([string]$OptionFile,[string]$Database,[string]$HostNam
         $old = $ErrorActionPreference
         try {
             $ErrorActionPreference = 'Continue'
-            $out = @(& $client.Mysql "--defaults-file=$OptionFile" '--protocol=TCP' "--host=$HostName" "--port=$Port" "--database=$Database" '--connect-timeout=8' '--batch' '--skip-column-names' '--raw' '--execute=SELECT VERSION()' 2>&1)
+            $probeArgs=@(Get-MySqlProbeArguments $OptionFile $Database $HostName $Port)+@('--connect-timeout=8','--execute=SELECT VERSION()')
+            $out = @(& $client.Mysql @probeArgs 2>&1)
             $rc = $LASTEXITCODE
         } finally { $ErrorActionPreference = $old }
         if ($rc -ne 0) {$safeProbeFailure=Get-MySqlNativeFailure $out $rc 'version probe'}
@@ -872,6 +877,20 @@ function Invoke-MySqlNative([string]$Exe,[string[]]$Arguments,[ValidateSet('vers
     if ($rc -ne 0 -or ($Phase -eq 'dump' -and @($output | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) }).Count)) {
         throw (Get-MySqlNativeFailure $output $rc $Phase)
     }
+    if ($Phase -ne 'dump') {
+        # Only the exact, known two-line MySQL cp720 fallback from native stderr is benign.
+        # Never discard stdout rows, other diagnostics, or a nonzero exit.
+        $localeWarning="mysql: Unknown OS character set 'cp720'."
+        $localeFallback="mysql: Switching to the default character set 'utf8mb4'."
+        $nativeErrors=@($output | Where-Object {$_ -is [System.Management.Automation.ErrorRecord]})
+        if ($nativeErrors.Count -eq 2 -and
+            @($nativeErrors | Where-Object {[string]$_ -ceq $localeWarning}).Count -eq 1 -and
+            @($nativeErrors | Where-Object {[string]$_ -ceq $localeFallback}).Count -eq 1) {
+            $output=@($output | Where-Object {$_ -isnot [System.Management.Automation.ErrorRecord]})
+        } elseif ($nativeErrors.Count) {
+            throw "MySQL $Phase produced unexpected native diagnostics; native output suppressed."
+        }
+    }
     return ,$output
 }
 function Get-MySqlDumpArguments([string]$OptionFile,[string]$Series,[string]$Database,[string]$File) {
@@ -944,7 +963,7 @@ function New-MySqlDump($Db,[string]$Stage,[string]$File) {
         $text="[client]`nprotocol=tcp`n"+'host='+(Quote-MySqlOption $Db.Host)+"`nport=$($Db.Port)`n"+'user='+(Quote-MySqlOption $Db.User)+"`n"+'password='+(Quote-MySqlOption $Db.Password)+"`n"
         [IO.File]::WriteAllText($opt,$text,$Utf8);$text=$null
         $client=Find-MySqlClient $opt $Db.Name $Db.Host $Db.Port
-        $base=@("--defaults-file=$opt",'--protocol=TCP',"--database=$($Db.Name)",'--batch','--skip-column-names','--raw')
+        $base=@(Get-MySqlProbeArguments $opt $Db.Name $Db.Host $Db.Port)
         $expected=$Db.BackupExpectedObjects
         if ($Db.ExplicitPrivilegedBackup) {$expected=Get-PrivilegedMySqlBackupBaseline $client $base}
         if ($expected) {
@@ -1720,6 +1739,8 @@ try {
         $FilesOnly=($choice -eq '2')
         $DatabaseOnly=($choice -eq '3')
         $IISOnly=($choice -eq '4')
+        # The interactive path must preserve existing archives in every mode.
+        $NoPrune=$true
     }
     if ($InteractiveRun -and -not ($FilesOnly -or $IISOnly)) {
         $ManagedBackupCredentials=$true
