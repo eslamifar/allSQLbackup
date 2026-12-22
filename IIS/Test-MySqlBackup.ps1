@@ -144,7 +144,8 @@ class NativeFixture {
         if (Test-Path -LiteralPath $nativeDir) {Remove-Item -LiteralPath $nativeDir -Recurse -Force}
     }
 }
-if (-not $Integration) {return}
+# The final negative native case intentionally returns nonzero; assertions already passed.
+if (-not $Integration) {$global:LASTEXITCODE=0;return}
 if (-not $env:PD_MYSQL_FIXTURE_DIR -or -not $env:PD_MYSQL_FIXTURE_MYSQL -or -not $env:PD_MYSQL_FIXTURE_DUMP) {
     throw 'Run this integration test through Test-MySqlBackupLab.sh.'
 }
