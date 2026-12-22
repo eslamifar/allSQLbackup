@@ -1,4 +1,4 @@
-# PD Website Backup (IIS) — V4.9
+# PD Website Backup (IIS) — V4.12 preview (experimental branch)
 
 Standalone website and database backup utility for Windows IIS. It is separate from the allSQLbackup application and does not require building that application.
 
@@ -12,6 +12,21 @@ Standalone website and database backup utility for Windows IIS. It is separate f
 - A local absolute backup path on NTFS with sufficient free space. The script checks paths and permissions and rejects reparse points.
 
 ## Quick start
+
+**Preview only:** The 4.12 preview has passed Windows PowerShell 5.1 synthetic/native fixture tests and disposable Linux MySQL 8.0.41 restore. It has not passed full interactive ISE/IIS/WinRAR and real Windows MySQL recovery acceptance. Do not replace the operational script or run this preview against an existing backup tree. Use a disposable Windows host with a snapshot and a new, empty, protected local destination.
+
+### First enrollment and subsequent managed backups
+
+1. Run the preview **without arguments** in elevated 64-bit Windows PowerShell ISE on the disposable IIS host. Select one lab site, type a fresh explicit destination (do not press Enter to accept `D:\backup`), and choose **3 (DatabaseOnly)**.
+2. Select `B` for a distinct dedicated backup account (recommended), or `DBA` only when intentionally testing an explicitly privileged account. Enter only lab credentials. Do not use root in mode B. For dedicated MySQL, supply independently DBA-verified schema object counts; do not guess. Confirm quiescence only if all writers and scheduled database work are actually paused. The encrypted per-site/per-endpoint credential is saved only after successful publication. Check both backup Status and CredentialEnrollmentStatus and independently restore the archive before relying on it.
+3. After successful enrollment, run under the **same Windows user and machine**. An explicit managed command is shown below. Missing or incompatible vault records must fail without a password prompt or fallback. Dedicated MySQL jobs also require `-BackupMySqlObjectCounts` with independently verified per-schema counts; see [credential store guide](BACKUP-CREDENTIAL-STORE.md). Only use `-MySqlWritersQuiesced` when writes really are paused.
+
+```powershell
+.\BackupWebsite.ps1 'example.test' 'D:\PD-Backup-Lab-Run01' -DatabaseOnly -ManagedBackupCredentials -NoPrune
+```
+
+**Important:** The positional legacy form `site path -DatabaseOnly` without a managed/explicit credential option uses the database login discovered in CMS configuration. It does not automatically read the enrolled managed vault and is not the recommended path for database backup. `-WhatIf` does discovery only; PLAN is not a backup. All interactive modes and managed runs preserve old archives; legacy runs must explicitly use `-NoPrune` to skip archive deletion.
+
 
 Copy BackupWebsite.ps1 to an administrator-controlled directory, for example C:\ProgramData\PDWebsiteBackup. Do not allow ordinary users or IIS application pools to modify this script, especially if scheduled as SYSTEM.
 
@@ -60,7 +75,7 @@ For a one-off local Full job, if you have independently confirmed a discovered d
 .\BackupWebsite.ps1 'example.com' 'D:\backup-one-off' -LocalSqlWindowsAuth -ExcludeLocalSqlDatabase 'old-catalog,retired-catalog'
 ```
 
-Run an actual backup:
+Legacy CMS-account command examples (not the recommended preview test):
 
 ```powershell
 .\BackupWebsite.ps1 'example.com' 'D:\backup'
@@ -82,7 +97,7 @@ Modes are mutually exclusive. Use `-WhatIf` with any mode to inspect the plan. D
 
 In Full mode, unresolved database discovery does not prevent publishing the verified website and IIS archives. Independently resolved databases are still included. The console, per-site manifest, central report, and `-Status` report `PARTIAL` and the reason, not a complete Full success. If database discovery finds no connection for a known static site, that is a normal Full success; for unrecognized dynamic sites, a missing connection is not proof of no database. An actual dump or archive failure is still `FAILED`.
 
-Examples:
+Legacy mode examples (database modes use CMS credentials unless an explicit credential option is present). Use managed commands above for the preview and a separate destination; do not copy these old paths into a pilot.
 
 ```powershell
 .\BackupWebsite.ps1 '*' 'D:\backup'
